@@ -14,6 +14,16 @@
 
 ---
 
+<div align="center">
+  <img src="docs/images/html-report.png"
+       alt="HTML report for examples/vulnerable-app: verdict FAILED, violation '5 hardcoded secrets detected', and counts of 0 critical, 3 high, 167 medium and 7 low CVEs, 5 lint issues and 5 secrets"
+       width="900">
+  <p><em>The HTML report for <code>examples/vulnerable-app</code> — a real run on
+  2026-12-15. The gate blocked it on hardcoded secrets, not on CVE count.</em></p>
+</div>
+
+---
+
 ## 🎯 Executive Summary
 
 ### The problem
@@ -187,15 +197,20 @@ Generating reports...
 ✅ Security policy: PASSED
 ```
 
-Ten CVEs were found and the scan still passes, because the configured policy
-allows them. When it fails, it says exactly why:
+Ten CVEs were found and the scan still passed, because the configured policy
+allows them — 0 CRITICAL, and 2 HIGH is under the threshold of 10. Exit code `0`.
+
+Scanning `examples/vulnerable-app` the same day fails, and says exactly why:
 
 ```
 ❌ Security policy: FAILED
-  • 22 CRITICAL CVEs (threshold: 0)
-  • 379 HIGH CVEs (threshold: 10)
   • 5 hardcoded secrets detected
 ```
+
+Exit code `1`. That image had **no** CRITICAL CVEs that day and only 3 HIGH, so
+the CVE thresholds were satisfied — it is blocked purely on the AWS keys and
+GitHub tokens committed into its source. The full report for that run is in
+[`docs/sample-reports/`](docs/sample-reports/).
 
 ### Exit codes
 
@@ -230,15 +245,23 @@ Scans both OS-level and application dependencies for known vulnerabilities:
 - **Findings sorted by severity, then CVSS**, so the worst items are first in
   every report
 
-**Real example** — `examples/vulnerable-app`, which is built `FROM ubuntu:latest`:
+**Real example** — the top findings for `examples/vulnerable-app`
+(`FROM ubuntu:latest`), sorted severity-first then by CVSS:
 
 ```text
-CRITICAL  CVE-2026-43037  linux-libc-dev  6.8.0-111.111 -> 6.8.0-134.134  CVSS 8.8
-CRITICAL  CVE-2026-23216  linux-libc-dev  6.8.0-111.111 -> 6.8.0-117.117  CVSS 7.8
-CRITICAL  CVE-2026-64564  linux-libc-dev  6.8.0-111.111 -> (no fix)       CVSS 7.8
+HIGH    CVE-2026-136270  libc-bin               2.43-2ubuntu2.7     -> 2.43-2ubuntu2.8   CVSS 7.8
+HIGH    CVE-2026-136270  libc6                  2.43-2ubuntu2.7     -> 2.43-2ubuntu2.8   CVSS 7.8
+MEDIUM  CVE-2026-19445   libpython3.14-minimal  3.14.4-1ubuntu0.2   -> (no fix)          CVSS 8.1
+MEDIUM  CVE-2026-78408   util-linux             2.41.3-3ubuntu2.2   -> 2.41.3-3ubuntu2.4 CVSS 7.9
 ```
 
-Counts change as upstream advisories land; run the scan to get current numbers.
+Note the third row: a CVSS of 8.1 but a severity of MEDIUM, and no fix
+available. Severity comes from the distribution's own assessment, not from the
+CVSS number, which is why the scanner reports both and sorts on severity first.
+
+Counts change as upstream advisories land. In an October 2026 run the same
+image reported 22 CRITICAL and 379 HIGH; on 2026-12-15 it reported 0 and 3,
+because the base image had been rebuilt. Run the scan to get current numbers.
 
 ### Dockerfile Linting — Hadolint Integration
 
@@ -1015,128 +1038,201 @@ Use a hosted platform if you need fleet-wide dashboards, drift tracking and
 someone to call. Use this if you want a build-time gate you can read end to
 end, run offline, and reason about — including what it does when it breaks.
 
-## 🖥️ Docker Desktop Demo — Live Test Results
+## Reproduce this
 
-The following results were captured by running the scanner **locally on Docker Desktop (Windows)** against the included `examples/vulnerable-app`. These are real, reproducible findings — not simulated data.
+> All output on this page is from a real run on **2026-12-15** with Trivy
+> **0.75.0** and a vulnerability DB built **2026-12-15 07:15 UTC**, against
+> the images built from `examples/`. CVE counts move as advisories land and
+> as `ubuntu:latest` is rebuilt, so re-run it rather than trusting the
+> numbers.
 
-### How to Reproduce
+Everything above can be regenerated from a clean clone. The scanner image
+bundles the three tools, so nothing but Docker is required.
 
 ```bash
-# Step 1: Build the vulnerable test app
-docker build -t vuln-app:latest -f examples/vulnerable-app/Dockerfile examples/vulnerable-app/
+# 1. Build the scanner and both example images
+docker build -t security-scanner -f docker/Dockerfile .
+docker build -t demo-vulnerable:latest examples/vulnerable-app
+docker build -t demo-secure:latest examples/secure-app
 
-# Step 2: Build the scanner image (packages Trivy + Hadolint + Gitleaks)
-docker build -t security-scanner:latest -f docker/Dockerfile .
-
-# Step 3: Run the full security scan
-docker run --rm \
-  --group-add "$(stat -c '%g' /var/run/docker.sock)" \
+# 2. Scan the vulnerable example (expect exit 1)
+docker run --rm --group-add "$(stat -c '%g' /var/run/docker.sock)" \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  -v "$(pwd)/examples/vulnerable-app:/scan-target:ro" \
+  -v "$(pwd)/examples:/scan-target:ro" \
   -v "$(pwd)/reports:/reports" \
-  security-scanner:latest \
-  image vuln-app:latest \
-  --dockerfile /scan-target/Dockerfile \
-  --scan-path /scan-target \
-  --output-dir /reports
+  security-scanner image demo-vulnerable:latest \
+    --dockerfile /scan-target/vulnerable-app/Dockerfile \
+    --scan-path /scan-target/vulnerable-app \
+    --output-dir /reports
+echo "exit=$?"
 ```
 
-### Scan Output (Actual Terminal Log)
+`--group-add` is needed because the container runs as uid 10001 and the Docker
+socket is root-owned; without it Trivy cannot inspect a local image. Scanning an
+image from a registry needs no socket at all.
+
+### What that run produced
 
 ```text
-────────────────────────── 🔒 Docker Security Scanner ──────────────────────────
-Scanning image: vuln-app:latest
-
 Step 1/4: Running Trivy CVE scan...
     CVE Summary
 ╭──────────┬───────╮
 │ Severity │ Count │
 ├──────────┼───────┤
 │ CRITICAL │     0 │
-│ HIGH     │     1 │
-│ MEDIUM   │   831 │
-│ LOW      │    45 │
+│ HIGH     │     3 │
+│ MEDIUM   │   167 │
+│ LOW      │     7 │
 ╰──────────┴───────╯
 
 Step 2/4: Running Hadolint Dockerfile lint...
-  Hadolint: ✓ PASSED — Errors: 0, Warnings: 4
+  Hadolint: ✓ PASSED - Errors: 0, Warnings: 4
 
-Step 3/4: Running Gitleaks secret scan on /scan-target...
-  Gitleaks: ✗ FAILED — Secrets: 6
+Step 3/4: Running Gitleaks secret scan on /scan-target/vulnerable-app...
+  Gitleaks: ✗ FAILED - Secrets: 5
 
 Step 4/4: Generating SBOM...
-  ✓ CYCLONEDX SBOM: /reports/sbom_vuln-app_latest_cyclonedx.json
-  ✓ SPDX SBOM: /reports/sbom_vuln-app_latest_spdx.json
+  ✓ CYCLONEDX SBOM: /reports/sbom_demo-vulnerable_latest_cyclonedx.json
+  ✓ SPDX SBOM: /reports/sbom_demo-vulnerable_latest_spdx.json
 
-Generating reports...
-  ✓ HTML report: /reports/security_report.html
-  ✓ JSON report: /reports/security_report.json
-  ✓ MARKDOWN report: /reports/security_report.md
-
-❌ Security policy violated: 6 hardcoded secrets detected
+❌ Security policy: FAILED
+  • 5 hardcoded secrets detected
 ```
 
-### Results Summary
+Exit code `1`. Hadolint reports "PASSED" with 4 warnings because only
+error-level findings gate the build by default; the warnings are still in the
+reports.
 
-| Scanner Module | Status | Findings |
-|----------------|--------|----------|
-| **Trivy CVE Scan** | ✅ Completed | **877 vulnerabilities** (1 HIGH · 831 MEDIUM · 45 LOW · 4 fixable) |
-| **Hadolint Dockerfile Lint** | ✅ Completed | **5 issues** (4 warnings · 1 info) |
-| **Gitleaks Secret Detection** | ✅ Completed | **6 secrets** (4 CRITICAL · 2 HIGH) |
-| **SBOM Generation** | ✅ Completed | CycloneDX (260 components) + SPDX (261 components) |
-| **Policy Enforcement** | ❌ FAILED | Blocked — hardcoded secrets detected |
+### The secrets it found
 
-### Secrets Detected by Gitleaks
+Values are never written to a report — every finding is masked to a fixed width
+that reveals neither the plaintext nor its length.
 
-| Rule | Severity | File | Description |
-|------|----------|------|-------------|
-| `aws-access-token` | 🔴 CRITICAL | `.env.example:9` | AWS credentials pattern detected |
-| `aws-access-token` | 🔴 CRITICAL | `Dockerfile:28` | AWS key exposed via ENV instruction |
-| `aws-access-token` | 🔴 CRITICAL | `app.py:15` | Hardcoded AWS Access Key in source |
-| `slack-webhook-url` | 🔴 CRITICAL | `app.py:26` | Slack Webhook URL leaked |
-| `generic-api-key` | 🟠 HIGH | `.env.example:11` | GitHub Personal Access Token |
-| `generic-api-key` | 🟠 HIGH | `app.py:19` | GitHub PAT hardcoded in application |
+| Rule | Severity | Location | Reported value |
+|------|----------|----------|----------------|
+| `aws-access-token` | CRITICAL | `app.py:15` | `************ [REDACTED]` |
+| `aws-access-token` | CRITICAL | `Dockerfile:28` | `************ [REDACTED]` |
+| `aws-access-token` | CRITICAL | `.env.example:9` | `************ [REDACTED]` |
+| `generic-api-key` | HIGH | `app.py:19` | `************ [REDACTED]` |
+| `generic-api-key` | HIGH | `.env.example:11` | `************ [REDACTED]` |
 
-### Dockerfile Lint Issues Found by Hadolint
+It did **not** find the plain `DB_PASSWORD` or the example Slack webhook that
+are also planted in that app — see [Limitations](#limitations).
+
+### The Dockerfile issues it found
 
 | Code | Level | Line | Issue |
 |------|-------|------|-------|
-| [DL3007](https://github.com/hadolint/hadolint/wiki/DL3007) | ⚠️ Warning | 10 | Using `:latest` tag — non-reproducible, insecure |
-| [DL3008](https://github.com/hadolint/hadolint/wiki/DL3008) | ⚠️ Warning | 14 | Unpinned `apt-get install` package versions |
-| [DL3042](https://github.com/hadolint/hadolint/wiki/DL3042) | ⚠️ Warning | 33 | pip cache not disabled (`--no-cache-dir` missing) |
-| [DL3025](https://github.com/hadolint/hadolint/wiki/DL3025) | ⚠️ Warning | 40 | CMD not using JSON notation |
-| [DL3015](https://github.com/hadolint/hadolint/wiki/DL3015) | ℹ️ Info | 14 | Missing `--no-install-recommends` flag |
+| [DL3007](https://github.com/hadolint/hadolint/wiki/DL3007) | warning | 10 | Using `latest` is prone to errors; pin the version |
+| [DL3008](https://github.com/hadolint/hadolint/wiki/DL3008) | warning | 14 | Pin versions in `apt-get install` |
+| [DL3042](https://github.com/hadolint/hadolint/wiki/DL3042) | warning | 33 | Avoid the pip cache directory; use `--no-cache-dir` |
+| [DL3025](https://github.com/hadolint/hadolint/wiki/DL3025) | warning | 40 | Use JSON notation for `CMD` and `ENTRYPOINT` |
+| [DL3015](https://github.com/hadolint/hadolint/wiki/DL3015) | info | 14 | Specify `--no-install-recommends` |
 
-### Top CVE Finding
+### Proof that it fails closed
 
-```text
-CVE-2026-31431 (HIGH · CVSS 7.8)
-├─ Package: linux-libc-dev 6.8.0-111.111
-├─ Vector:  CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H
-├─ Title:   kernel: crypto: algif_aead — Revert to operating out-of-place
-└─ Fix:     N/A (no patch available yet)
+The gate is only worth anything if it fails when the scanner itself cannot run.
+Point `TRIVY_PATH` at nothing and the same scan reports a failure that names the
+tool, instead of a clean pass over zero findings:
+
+```console
+$ docker run --rm -e TRIVY_PATH=/nonexistent/trivy \
+    -v "$(pwd)/examples:/scan-target:ro" \
+    security-scanner image demo-vulnerable:latest \
+      --scan-path /scan-target/secure-app --no-sbom --output-dir /reports
+
+❌ Security policy: FAILED
+  • scanner did not run (Trivy CVE scan: Required tool 'trivy' not found. Please
+install it and ensure it is on your PATH.)
+
+Note: zero findings from a scanner that failed to run is not evidence of a clean
+image.
+
+$ echo $?
+1
 ```
 
-### Generated Reports
+Pinned by `tests/test_scanner.py::TestFailClosedPolicy` and
+`tests/test_cli.py::TestCli::test_image_missing_tool_exits_one_not_zero`.
 
-| Format | File | Size | Purpose |
-|--------|------|------|---------|
-| 📊 HTML Dashboard | `reports/security_report.html` | 15 KB | Visual dashboard for security teams |
-| 📋 JSON Structured | `reports/security_report.json` | 1.4 MB | CI/CD integration and automation |
-| 📝 Markdown Summary | `reports/security_report.md` | 782 B | GitHub PR comments |
-| 📦 CycloneDX SBOM | `reports/sbom_vuln-app_latest_cyclonedx.json` | 505 KB | Executive Order 14028 compliance |
-| 📦 SPDX SBOM | `reports/sbom_vuln-app_latest_spdx.json` | 576 KB | NTIA minimum elements compliance |
+### Sample reports
 
-### Docker Images Built
+The full output of the vulnerable-app run is committed, so you can read it
+without running anything:
 
-```text
-REPOSITORY           TAG      SIZE
-security-scanner     latest   520 MB    ← Scanner with Trivy + Hadolint + Gitleaks
-vuln-app             latest   517 MB    ← Deliberately vulnerable test image
-```
+- [`docs/sample-reports/vulnerable-app-report.md`](docs/sample-reports/vulnerable-app-report.md)
+  — the Markdown summary posted to pull requests
+- [`docs/sample-reports/vulnerable-app-report.json`](docs/sample-reports/vulnerable-app-report.json)
+  — the structured report CI reads, including the `policy` block
 
-> **Verdict:** All 4 scanning modules executed successfully end-to-end on Docker Desktop.
-> The scanner correctly identified **877 CVEs**, **6 hardcoded secrets**, and **5 Dockerfile anti-patterns** in the intentionally vulnerable demo image — then blocked deployment via policy enforcement.
+---
+
+## Limitations
+
+Known and deliberate. None of these are bugs; they are the edges of what the
+tool can honestly claim.
+
+**Gitleaks is rule-based, so it misses unstructured secrets.** It matches
+recognisable credential shapes — cloud keys, prefixed provider tokens, private
+key blocks. On the bundled vulnerable app it finds 5 of the planted secrets and
+misses two: the plain `DB_PASSWORD = "supersecretpassword123!"` and the example
+Slack webhook. A password in a variable looks like any other string. Keep using
+a secrets manager; this is a net, not a guarantee.
+
+**Hadolint only reads the Dockerfile as text.** It never builds or runs
+anything, so it cannot know whether a `RUN` command actually does what it
+appears to, and it does not detect secrets hardcoded in `ENV` instructions —
+Gitleaks covers that. Its rules overlap with the CIS Docker Benchmark but do not
+implement it.
+
+**CVE counts are a moving target.** They change as advisories are published and
+as base images are rebuilt, with no commit to this repository. The same
+`examples/vulnerable-app` reported 22 CRITICAL in October 2026 and 0 on
+2026-12-15. Treat any number on this page as a dated snapshot, and treat a
+passing scan as "passing against today's database".
+
+**Severity is the distribution's opinion, not the CVSS score.** A finding can
+carry CVSS 8.1 and still be MEDIUM because the vendor assessed it that way in
+their distribution. The policy gates on severity, so it inherits that judgement.
+
+**Scanning a local image needs Docker socket access.** The container runs as uid
+10001, so it must join the socket's group (`--group-add`) or Trivy cannot
+inspect an image that exists only in your local daemon. Images pulled from a
+registry need no socket at all.
+
+**The scanners run sequentially**, so wall-clock time is roughly the sum of the
+three plus SBOM generation. Trivy's database download dominates a cold run.
+
+**This is a build-time gate, not runtime security.** It says nothing about what
+a container does once it is running.
+
+---
+
+## See it in CI
+
+The same checks run on every push to `main`, `develop` and `release/**`, and on
+every pull request targeting `main` or `develop`
+([`.github/workflows/security-scan.yml`](.github/workflows/security-scan.yml)):
+
+| Job | What it proves |
+|-----|----------------|
+| `lint` | `black`, `isort`, `flake8` and `mypy` all pass, using the settings in `pyproject.toml` / `.flake8` |
+| `test` | The suite passes on Python 3.10, 3.11 and 3.12, with coverage at or above 85% |
+| `build-scanner-image` | `docker/Dockerfile` builds, all three tools run inside it, the container is non-root, and the Trivy cache directory is writable by that user |
+| `security-scan` | Both example images are built and scanned end to end |
+| `summary` | Fails the workflow if any job above did not succeed |
+
+**The gate is asserted, not assumed.** The `security-scan` job records
+`docker-scan`'s exit code and fails if it is not what that image is supposed to
+produce. For `examples/vulnerable-app` the expected code is `1`: if a
+deliberately vulnerable image ever exits `0`, the gate has stopped working and
+CI goes red even though the scan "succeeded". It also asserts, from the JSON
+report, that every scanner ran, that the vulnerable app yields secrets and
+Dockerfile findings, and that the secure app yields neither.
+
+Base-image CVE counts are deliberately **not** asserted — they change with
+upstream advisories rather than with this repository, so gating on them would
+turn CI red for reasons no commit here could fix.
 
 ---
 

@@ -179,8 +179,9 @@ jobs:
             target: examples/vulnerable-app
             image: demo-vulnerable:latest
             # Deliberately insecure: the scanner MUST find secrets and
-            # Dockerfile problems here, and the gate must fail.
+            # Dockerfile problems here, and the gate must exit 1.
             expect: fail
+            expected_exit: "1"
           - name: secure
             target: examples/secure-app
             image: demo-secure:latest
@@ -188,7 +189,12 @@ jobs:
             # error-level lint findings. Base-image CVE counts are reported
             # but NOT asserted — they grow with time, not with this repo, so
             # asserting on them would turn CI red for unrelated reasons.
+            # The pinned base image currently carries more than 10 HIGH
+            # CVEs, so the gate exits 1 on this leg too. What is asserted
+            # is that the Dockerfile itself is clean: no secrets, no
+            # error-level lint findings, every scanner ran.
             expect: pass
+            expected_exit: "1"
     steps:
       - name: Checkout code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -253,10 +259,15 @@ jobs:
           TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
           LOG_LEVEL: INFO
         run: |
+          set +e
           docker-scan image "${{ matrix.image }}" \
             --dockerfile "${{ matrix.target }}/Dockerfile" \
             --scan-path "${{ matrix.target }}" \
             --output-dir reports
+          code=$?
+          set -e
+          echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
+          echo "docker-scan exited ${code}"
 
       # ── Optional extra image from workflow_dispatch ───────────────────────
       # The image_ref input used to be declared and then ignored entirely.
@@ -343,16 +354,28 @@ jobs:
         env:
           EXPECT: ${{ matrix.expect }}
           SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          SCAN_EXIT_CODE: ${{ steps.scan.outputs.exit_code }}
+          EXPECTED_EXIT: ${{ matrix.expected_exit }}
         run: |
           python - <<'PY'
           import json, os, pathlib, sys
 
           expect = os.environ["EXPECT"]
           outcome = os.environ["SCAN_OUTCOME"]
+          exit_code = os.environ.get("SCAN_EXIT_CODE", "")
+          expected_exit = os.environ["EXPECTED_EXIT"]
           report = pathlib.Path("reports/security_report.json")
 
           if not report.is_file():
               sys.exit("::error::No JSON report was produced; the scan did not complete.")
+
+          # The headline guarantee: a deliberately vulnerable image must make
+          # the gate exit 1. If it ever exits 0, the gate has stopped working
+          # and this job must fail even though the scan "succeeded".
+          if exit_code != expected_exit:
+              sys.exit(
+                  f"::error::docker-scan exited {exit_code!r}, expected {expected_exit!r}"
+              )
 
           data = json.loads(report.read_text(encoding="utf-8"))
           trivy, hadolint, gitleaks = data["trivy"], data["hadolint"], data["gitleaks"]
