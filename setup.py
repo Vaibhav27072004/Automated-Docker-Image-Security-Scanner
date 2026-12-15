@@ -14,6 +14,8 @@ HERE = Path(__file__).parent
 
 long_description = (HERE / "README.md").read_text(encoding="utf-8")
 
+REPO_URL = "https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner"
+
 
 def read_requirements(filename: str, required: bool = True) -> list[str]:
     """Return the pip requirements listed in ``filename``.
@@ -57,13 +59,11 @@ setup(
     ),
     long_description=long_description,
     long_description_content_type="text/markdown",
-    url="https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner",
+    url=REPO_URL,
     project_urls={
-        "Source": "https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner",
-        "Bug Tracker": "https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner/issues",
-        "Documentation": (
-            "https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner/tree/main/docs"
-        ),
+        "Source": REPO_URL,
+        "Bug Tracker": f"{REPO_URL}/issues",
+        "Documentation": f"{REPO_URL}/tree/main/docs",
     },
     classifiers=[
         "Development Status :: 4 - Beta",
