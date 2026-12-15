@@ -24,111 +24,98 @@
 
 ---
 
-## 🎯 Executive Summary
+## What it is
 
-### The problem
+`docker-scan` is one command that runs three security tools over a container
+image and its build context, applies a single policy, and exits `0` or `1` so a
+pipeline can gate on it.
 
-Container images routinely ship with known CVEs and hardcoded credentials, and
-the fix is well understood: scan at build time and block the bad build. Most
-teams add a scanner to CI and move on.
+| Check | Tool | Finds |
+|-------|------|-------|
+| CVEs | Trivy | OS and language-package vulnerabilities, with CVSS and fix availability |
+| Dockerfile lint | Hadolint | misconfigurations and anti-patterns, plus ShellCheck on `RUN` bodies |
+| Secrets | Gitleaks | hardcoded credentials in the build context |
+| SBOM | Trivy | CycloneDX and SPDX component inventories |
 
-The failure mode nobody tests is what the gate reports **when the scanner
-itself cannot run.** A scanner that fails to start finds nothing — and "found
-nothing" is the same zero as "found no problems." A gate that reads only that
-number cannot tell a broken scanner from a clean image, so it shows a green
-check mark for both.
+Output is an HTML dashboard, a JSON report for automation, and a Markdown
+summary sized for a pull request comment.
 
-That is the problem this project solves, and it is not theoretical: **this
-scanner had that bug, and we caught it reporting `✅ PASSED` on an image
-carrying 22 CRITICAL CVEs and 5 hardcoded credentials** — with zero scans
-having run. Three ordinary mistakes reached that path, including following this
-project's own setup documentation. See
-[**The Real-World Problem This Solves**](#-the-real-world-problem-this-solves)
-for the full case study, the root cause, and the fix.
-
-### What this scanner does
-
-Four checks over an image and its build context, in one pass:
-
-✓ **Trivy CVE scanning** → OS and language-package CVEs with CVSS scores
-✓ **Hadolint analysis** → Dockerfile misconfiguration and anti-pattern linting
-✓ **Gitleaks detection** → hardcoded secrets in the build context
-✓ **SBOM generation** → CycloneDX and SPDX component inventories
-
-### What makes it a gate you can trust
-
-**One verdict, computed once.** A single `PolicyDecision` is produced *before*
-any report is written, and the console output, all three report formats and the
-process exit code read that same object. They cannot disagree — which they
-previously did, three different ways, in a single run.
-
-**It fails closed.** A scanner that could not run is a policy violation that
-names the tool and the reason, never a quiet zero:
-
-```console
-❌ Security policy: FAILED
-  • scanner did not run (Trivy CVE scan: Required tool 'trivy' not found...)
-
-Note: zero findings from a scanner that failed to run is not evidence of a
-clean image.
-```
-
-**The policy decides, not the raw counts.** A LOW CVE in a base image does not
-fail your build unless you say so. `FAIL_ON_SEVERITY` and the thresholds are
-the only thing that sets the verdict, and a separate `is_clean` flag carries the
-stricter "nothing at all was found" fact so the two never get confused.
-
-### Verified results
-
-Both bundled examples, scanned with the shipped defaults.
-
-> Snapshot from **2026-12-15**, Trivy **0.75.0**, vulnerability DB built
-> **2026-12-15 07:15 UTC**. CVE counts move as advisories land and as the
-> `ubuntu:latest` base is rebuilt, so re-run it rather than trusting these
-> numbers; the commands are in [Reproduce this](#reproduce-this).
-
-| | `examples/vulnerable-app` | `examples/secure-app` |
-|---|---|---|
-| CRITICAL CVEs | 0 | 0 |
-| HIGH CVEs | 3 | 59 |
-| MEDIUM / LOW CVEs | 167 / 7 | 126 / 93 |
-| Fixable CVEs | 55 of 183 | 105 of 297 |
-| Hardcoded secrets | **5** | 0 |
-| Dockerfile findings | 5 (0 error-level) | **0** |
-| SBOM components | 158 (CycloneDX) / 159 (SPDX) | 90 / 91 |
-| Exit code | `1` | `1` |
-| Verdict | ❌ **FAILED** — 5 hardcoded secrets detected | ❌ **FAILED** — 59 HIGH CVEs (threshold: 10) |
-
-**Both fail, for opposite reasons, and that is the point.**
-
-The vulnerable app fails on secrets: AWS keys and GitHub tokens committed into
-`app.py`, the `Dockerfile` and `.env.example`. Its CVE count is low today only
-because `ubuntu:latest` was rebuilt recently — in an October 2026 run the same
-image carried 22 CRITICAL and 379 HIGH. That volatility is exactly why the gate
-reads a policy rather than a fixed number.
-
-The secure app fails on CVEs it does not control. Its Dockerfile is clean —
-digest-pinned base image, non-root user, multi-stage build, no secrets, zero
-Hadolint findings — but the `python:3.12-slim` base it pins contributes 59 HIGH
-CVEs, over the default threshold of 10. **Nothing in the Dockerfile can fix
-that**; the options are to re-pin to a patched base, accept the risk by raising
-`HIGH_THRESHOLD`, or move to a smaller base. Separating "your Dockerfile is
-wrong" from "your base image is old" is the triage split the scanner exists to
-make visible, and hiding the second behind a green check would defeat it.
+**The part that matters:** the verdict is computed once and the gate fails
+closed, so a scanner that could not run is a failure rather than a silent pass.
+That is not a design flourish — it is a bug this project shipped and then fixed.
 
 ---
 
-## ⚡ Start Here — 3 Minutes to First Scan
+## The problem it solves
 
-**What you'll have after 3 minutes:**
-- ✅ A working security scanner running locally
-- ✅ A real vulnerability report for the bundled demo image
-- ✅ An HTML dashboard, a JSON report and a Markdown PR summary
-- ✅ An exit code your CI can gate on
+Adding a vulnerability scanner to CI is a solved problem — one step in a YAML
+file. The part nobody checks is the failure mode: **what does the gate report
+when the scanner itself cannot run?**
 
-**Requirements:** Docker + Python 3.10+ (3.9 is end-of-life and unsupported)
+A scanner that fails to start finds nothing. "Found nothing" and "found no
+problems" are the same number: zero. A gate that reads only that number cannot
+tell a broken scanner from a clean image, and shows a green check for both.
+That is worse than having no scanner. No scanner leaves you aware that nothing
+was checked; a scanner that fails open leaves you confidently wrong, with an
+artifact trail that says you checked.
 
-### 1. Installation
+### The bug this project had
+
+The original policy counted findings and never looked at whether the scan ran:
+
+```python
+# The whole check. result.trivy.error was never read.
+if sev == "CRITICAL" and result.trivy.critical_count > self.config.critical_threshold:
+    violations.append(...)
+```
+
+Pointed at an image carrying hardcoded AWS and GitHub credentials, with the
+tools unavailable:
+
+**Before** — nothing scanned, green light:
+
+```console
+$ docker-scan image demo-vulnerable:latest --scan-path examples/vulnerable-app
+Step 1/4: Running Trivy CVE scan...
+  ERROR  Trivy scan failed: Required tool 'trivy' not found.
+Step 3/4: Running Gitleaks secret scan...
+  ERROR  Gitleaks scan failed: Required tool 'gitleaks' not found.
+
+✅ Security policy: PASSED
+```
+
+**After** — same command, same missing tools:
+
+```console
+❌ Security policy: FAILED
+  • scanner did not run (Trivy CVE scan: Required tool 'trivy' not found. Please
+install it and ensure it is on your PATH.)
+
+Note: zero findings from a scanner that failed to run is not evidence of a clean
+image.
+$ echo $?
+1
+```
+
+Three ordinary paths reached that fail-open state, two of them by following
+this project's own setup documentation: a `.env` template pointing at config
+files that did not exist (so Gitleaks aborted), a container whose non-root user
+could not create Trivy's cache directory, and a `/dev/stdout` report path that
+does not exist on Windows, which left the scanner silently producing nothing on
+that platform.
+
+The fix was to compute the verdict exactly once, in
+`SecurityScanner.evaluate_policy()`, and to treat a scanner that could not run
+as a violation rather than as zero findings. Pinned by
+`tests/test_scanner.py::TestFailClosedPolicy`.
+
+> **The lesson, and the reason this repo exists:** a security control that fails
+> open is not a weak control. It is a liability, because it manufactures
+> evidence that the check was performed.
+
+---
+
+## Quick start
 
 ```bash
 git clone https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner.git && \
@@ -137,9 +124,8 @@ git clone https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Sca
   pip install -e .
 ```
 
-*(Ensure you have `trivy`, `hadolint`, and `gitleaks` installed. See [Installation](#-installation) for details or Docker alternative).*
+*(Ensure you have `trivy`, `hadolint`, and `gitleaks` installed. See [Installation](#installation-and-configuration) for details or Docker alternative).*
 
-### 2. Three Progressive Examples
 
 Scan a public image:
 
@@ -159,7 +145,6 @@ Tighten the policy so any MEDIUM CVE also fails the build:
 docker-scan image vuln-app:latest --fail-on-severity CRITICAL,HIGH,MEDIUM
 ```
 
-### 3. Expected Output
 
 Scanning `alpine:3.19` with the shipped defaults — `FAIL_ON_SEVERITY=CRITICAL,HIGH`,
 `CRITICAL_THRESHOLD=0`, `HIGH_THRESHOLD=10`, so any CRITICAL fails and more
@@ -212,6 +197,81 @@ the CVE thresholds were satisfied — it is blocked purely on the AWS keys and
 GitHub tokens committed into its source. The full report for that run is in
 [`docs/sample-reports/`](docs/sample-reports/).
 
+---
+
+## Verified results
+
+Both bundled examples, scanned with the shipped defaults.
+
+> Snapshot from **2026-12-15**, Trivy **0.75.0**, vulnerability DB built
+> **2026-12-15 07:15 UTC**. CVE counts move as advisories land and as the
+> `ubuntu:latest` base is rebuilt, so re-run it rather than trusting these
+> numbers; the commands are in [Reproduce this](#reproduce-this).
+
+| | `examples/vulnerable-app` | `examples/secure-app` |
+|---|---|---|
+| CRITICAL CVEs | 0 | 0 |
+| HIGH CVEs | 3 | 59 |
+| MEDIUM / LOW CVEs | 167 / 7 | 126 / 93 |
+| Fixable CVEs | 55 of 183 | 105 of 297 |
+| Hardcoded secrets | **5** | 0 |
+| Dockerfile findings | 5 (0 error-level) | **0** |
+| SBOM components | 158 (CycloneDX) / 159 (SPDX) | 90 / 91 |
+| Exit code | `1` | `1` |
+| Verdict | ❌ **FAILED** — 5 hardcoded secrets detected | ❌ **FAILED** — 59 HIGH CVEs (threshold: 10) |
+
+**Both fail, for opposite reasons, and that is the point.**
+
+The vulnerable app fails on secrets: AWS keys and GitHub tokens committed into
+`app.py`, the `Dockerfile` and `.env.example`. Its CVE count is low today only
+because `ubuntu:latest` was rebuilt recently — in an October 2026 run the same
+image carried 22 CRITICAL and 379 HIGH. That volatility is exactly why the gate
+reads a policy rather than a fixed number.
+
+The secure app fails on CVEs it does not control. Its Dockerfile is clean —
+digest-pinned base image, non-root user, multi-stage build, no secrets, zero
+Hadolint findings — but the `python:3.12-slim` base it pins contributes 59 HIGH
+CVEs, over the default threshold of 10. **Nothing in the Dockerfile can fix
+that**; the options are to re-pin to a patched base, accept the risk by raising
+`HIGH_THRESHOLD`, or move to a smaller base. Separating "your Dockerfile is
+wrong" from "your base image is old" is the triage split the scanner exists to
+make visible, and hiding the second behind a green check would defeat it.
+
+---
+
+---
+
+## How the gate decides
+
+One `PolicyDecision`, produced by `SecurityScanner.evaluate_policy()` **before**
+any report is written. The console output, all three report formats and the
+process exit code read that same object, so they cannot disagree.
+
+### Default policy
+
+These are the values shipped in the code; override any of them via environment
+variables or `.env` (see [Configuration](docs/configuration.md)).
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `FAIL_ON_SEVERITY` | `CRITICAL,HIGH` | Which CVE severities are considered at all |
+| `CRITICAL_THRESHOLD` | `0` | More than this many CRITICAL CVEs fails |
+| `HIGH_THRESHOLD` | `10` | More than this many HIGH CVEs fails. **`0` disables the HIGH check** rather than tightening it |
+| `FAIL_ON_DOCKERFILE_ERRORS` | `true` | Hadolint `error`-level findings fail; warnings do not |
+| `FAIL_ON_SCANNER_ERROR` | `true` | A scanner that could not run fails the gate |
+
+Any hardcoded secret fails the build; there is no threshold for secrets.
+MEDIUM and LOW CVEs never fail unless you add them to `FAIL_ON_SEVERITY`.
+
+### It fails closed
+
+`FAIL_ON_SCANNER_ERROR` defaults to `true`, and should stay there. Each tool's
+result carries an `error` string and a `ran` flag; any scanner that did not run
+becomes a violation naming the tool and the reason. Setting it to `false` lets
+a scan with no evidence report a pass — the errors still appear in the report,
+but they no longer gate.
+
+
 ### Exit codes
 
 | Code | Meaning |
@@ -228,7 +288,9 @@ Hadolint cannot run there is nothing to decide and it exits `2`.
 
 ---
 
-## 🛡️ Security Checks
+---
+
+## What each tool checks
 
 ### CVE Scanning — Trivy Integration
 
@@ -370,346 +432,37 @@ than one, so these do not sum to the component count.
 
 ---
 
-## 🏗️ Architecture & Workflow
-
-### Pipeline Stages
-
-**Stage 1: Inputs**
-```text
-image reference        (required)  e.g. demo-vulnerable:latest
---dockerfile <path>    (optional)  linted by Hadolint; must exist
---scan-path <dir>      (optional)  searched for secrets; must exist
-```
-
-The scanner does not inspect the image itself at this stage. It checks that the
-Dockerfile and scan paths exist (raising `DockerfileNotFoundError` or
-`ScanPathNotFoundError` if not) and hands the image reference to Trivy as a
-string. Pulling, layer walking and OS detection are all Trivy's job.
-
-**Stage 2: Security scanning (sequential)**
-
-The three tools run one after another, in this order. There is no threading or
-multiprocessing anywhere in the codebase, which is why the console output is
-numbered `Step 1/4` through `Step 4/4`.
-
-```text
-Trivy CVE scan  ->  Hadolint lint  ->  Gitleaks secrets  ->  SBOM  ->  aggregate
-```
-
-Each step is independent: if one fails, the others still run, and the failure is
-recorded against that tool rather than aborting the pipeline.
-
-**Stage 3: Policy decision**
-
-One `PolicyDecision`, produced by `SecurityScanner.evaluate_policy()`. With the
-defaults shipped in the code:
-
-```text
-Aggregated results
-        |
-        +-- any scanner failed to run?            -> FAIL   (FAIL_ON_SCANNER_ERROR=true)
-        +-- CRITICAL CVEs  >  0                   -> FAIL   (CRITICAL_THRESHOLD=0)
-        +-- HIGH CVEs      > 10                   -> FAIL   (HIGH_THRESHOLD=10)
-        +-- any hardcoded secret                  -> FAIL
-        +-- any Hadolint error-level finding      -> FAIL   (FAIL_ON_DOCKERFILE_ERRORS=true)
-        |
-        +-- otherwise                             -> PASS
-```
-
-MEDIUM and LOW CVEs do not fail the build unless you add them to
-`FAIL_ON_SEVERITY`. Setting `HIGH_THRESHOLD=0` disables the HIGH check
-altogether rather than making it stricter.
-
-**Stage 4: Report Generation**
-```text
-HTML Dashboard  ← For security teams to review
-JSON Structured ← For CI/CD integration
-Markdown Summary ← For GitHub PR comments
-SBOM Artifacts ← For compliance & procurement
-```
-
-### Key Design Decisions
-
-**Why these three tools?**
-- **Trivy** — open source, scans both OS packages and language dependencies,
-  and also emits CycloneDX and SPDX SBOMs. One tool covers two jobs here, which
-  is why there is no separate SBOM tool in this project.
-- **Hadolint** — a widely used Dockerfile linter. Its rules overlap with the
-  CIS Docker Benchmark but do not implement it.
-- **Gitleaks** — an open-source, rule-based secret scanner that can scan a
-  plain directory with no git history (`--no-git`), which is what a build
-  context usually is.
-
-**Why orchestrate them?**
-- One run instead of three, over the same image and build context.
-- One verdict, from one policy, instead of three exit codes to combine by hand.
-- One set of reports covering all three tools, in HTML, JSON and Markdown.
-- Each tool's result is kept separate, so a failure is attributable to the tool
-  that produced it.
-
-**Why generate SBOMs**
-- U.S. Executive Order 14028 drove SBOM requirements for software sold to the
-  US government, and those requirements have since spread to other buyers.
-- Log4Shell showed the practical value: the first question was "do we ship this
-  library, and at what version?", which an inventory answers in seconds.
-- Generating an SBOM is not a compliance attestation. It produces an artifact an
-  assessor will ask for; it does not by itself make you compliant with anything.
-
-### The actual flow
-
-`SecurityScanner.scan_image()` in
-[`src/docker_security_scanner/scanner.py`](src/docker_security_scanner/scanner.py)
-runs these steps in order. The scanner does not compute CVSS scores or
-exploitability; it reads what Trivy reports and applies the configured policy.
-
-```text
-SecurityScanner.scan_image(image, dockerfile_path, scan_path, output_dir)
-  1. TrivyScanner.scan(image)          -> TrivyScanResult  (CVEs; CVSS read from Trivy)
-  2. HadolintScanner.scan(dockerfile)  -> HadolintResult   (skipped if no --dockerfile)
-  3. GitleaksScanner.scan(scan_path)   -> GitleaksResult
-  4. SBOMGenerator.generate_all(image) -> list[SBOMResult] (skipped with --no-sbom)
-  5. SecurityScanner.evaluate_policy() -> PolicyDecision   <- the only verdict
-  6. ReportGenerator.generate_all()    -> html / json / markdown
-```
-
-Each of steps 1-4 is wrapped so that a tool which cannot run records an `error`
-and sets `ran = False`, rather than aborting the pipeline. Step 5 then treats
-any such error as a policy violation. Step 5 runs **before** step 6, so every
-report and the process exit code read the same `PolicyDecision`.
 
 ---
 
-## 📦 Installation
+## CI integration
 
-### Option 1: Docker (no local tool install)
+The same checks run on every push to `main`, `develop` and `release/**`, and on
+every pull request targeting `main` or `develop`
+([`.github/workflows/security-scan.yml`](.github/workflows/security-scan.yml)):
 
-The image bundles pinned builds of Trivy, Hadolint and Gitleaks and runs as a
-non-root user (uid 10001). Build it from the repository root -- the build
-context must include `src/`:
+| Job | What it proves |
+|-----|----------------|
+| `lint` | `black`, `isort`, `flake8` and `mypy` all pass, using the settings in `pyproject.toml` / `.flake8` |
+| `test` | The suite passes on Python 3.10, 3.11 and 3.12, with coverage at or above 85% |
+| `build-scanner-image` | `docker/Dockerfile` builds, all three tools run inside it, the container is non-root, and the Trivy cache directory is writable by that user |
+| `security-scan` | Both example images are built and scanned end to end |
+| `summary` | Fails the workflow if any job above did not succeed |
 
-```bash
-docker build -t security-scanner -f docker/Dockerfile .
-```
+**The gate is asserted, not assumed.** The `security-scan` job records
+`docker-scan`'s exit code and fails if it is not what that image is supposed to
+produce. For `examples/vulnerable-app` the expected code is `1`: if a
+deliberately vulnerable image ever exits `0`, the gate has stopped working and
+CI goes red even though the scan "succeeded". It also asserts, from the JSON
+report, that every scanner ran, that the vulnerable app yields secrets and
+Dockerfile findings, and that the secure app yields neither.
 
-**Scanning an image from a registry** needs no Docker socket at all:
-
-```bash
-docker run --rm -v "$(pwd)/reports:/reports" security-scanner image nginx:1.25
-```
-
-**Scanning an image that exists only in your local Docker daemon** needs access
-to the socket. Because the container runs as a non-root user, it must also join
-the group that owns the socket, or Trivy cannot inspect the image:
-
-```bash
-docker run --rm --group-add "$(stat -c '%g' /var/run/docker.sock)" -v /var/run/docker.sock:/var/run/docker.sock -v "$(pwd)/reports:/reports" security-scanner image myapp:latest
-```
-
-Without `--group-add`, Trivy reports `permission denied while trying to connect
-to the Docker API`, and the scan **fails** instead of reporting a clean image.
-If you would rather not expose the socket, push the image to a registry and
-scan it by reference.
-
-To lint a Dockerfile or scan a source tree, mount it read-only:
-
-```bash
-docker run --rm -v "$(pwd):/scan-target:ro" -v "$(pwd)/reports:/reports" security-scanner dockerfile /scan-target/Dockerfile
-```
-
-### Option 2: Manual Installation (Full Control)
-
-**Step 1: install the three tools**
-
-These are the exact versions pinned in [`docker/Dockerfile`](docker/Dockerfile)
-and installed by CI, so a local run matches a CI run.
-
-macOS:
-
-```bash
-brew install trivy hadolint gitleaks
-```
-
-Linux (x86_64) — pinned release binaries:
-
-```bash
-TRIVY_VERSION=0.75.0 HADOLINT_VERSION=2.12.0 GITLEAKS_VERSION=8.18.4; \
-curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
-  | sudo tar -xz -C /usr/local/bin trivy && \
-sudo curl -fsSL -o /usr/local/bin/hadolint \
-  "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-Linux-x86_64" && \
-sudo chmod +x /usr/local/bin/hadolint && \
-curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-  | tar -xz gitleaks && sudo mv gitleaks /usr/local/bin/
-```
-
-> `apt-get install trivy` does **not** work on a stock Ubuntu — Trivy is not in
-> the default archives. Use the pinned binary above, or add Aqua Security's
-> repository first:
->
-> ```bash
-> sudo apt-get install -y wget gnupg
-> wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
->   | gpg --dearmor | sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
-> echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
->   | sudo tee /etc/apt/sources.list.d/trivy.list
-> sudo apt-get update && sudo apt-get install -y trivy
-> ```
->
-> That repository tracks the latest release rather than the pinned one, so the
-> version you get will drift from CI.
-
-**Step 2: install the scanner**
-
-```bash
-git clone https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner.git
-cd Automated-Docker-Image-Security-Scanner
-pip install -e .
-```
-
-`pip install -e .` already installs the five runtime dependencies; a separate
-`pip install -r requirements.txt` is not needed. For the test and lint tooling
-as well, use `pip install -e ".[dev]"`.
-
-**Step 3: Verify installation**
-```bash
-docker-scan --help
-docker-scan image nginx:1.25 --no-sbom
-```
-
-### Environment Configuration
-
-Create a `.env` file to customize behavior:
-
-```bash
-# Severity levels that fail the pipeline
-FAIL_ON_SEVERITY=CRITICAL,HIGH
-
-# 0 = any critical CVE fails; 10 = up to 10 allowed
-CRITICAL_THRESHOLD=0
-
-# Report formats (comma-separated)
-REPORT_FORMATS=html,json,markdown
-
-# SBOM standards
-SBOM_FORMATS=cyclonedx,spdx
-
-# Output directory
-REPORT_OUTPUT_DIR=./reports
-```
-
-See [Configuration Guide](docs/configuration.md) for all available options.
+Base-image CVE counts are deliberately **not** asserted — they change with
+upstream advisories rather than with this repository, so gating on them would
+turn CI red for reasons no commit here could fix.
 
 ---
 
-## 💻 Usage Patterns
-
-### Pattern 1: Local Development — Scan Before Committing
-
-Catch vulnerabilities before they reach your team:
-
-```bash
-# Scan the image you just built
-docker build -t myapp:dev .
-docker-scan image myapp:dev
-
-# If CRITICAL CVEs found:
-# ❌ Exit code 1, scan fails
-# Fix the Dockerfile, rebuild, rescan
-```
-
-**When to use**: Daily development, pre-commit checks
-
----
-
-### Pattern 2: Production Gates — CI/CD Integration
-
-Every merge to main must pass security gates:
-
-```bash
-# In your CI/CD (GitHub Actions, GitLab CI, Jenkins, etc.)
-docker build -t myapp:${GITHUB_SHA} .
-docker-scan image myapp:${GITHUB_SHA}
-
-# If this fails:
-# - The step exits 1, so the job fails and deployment is blocked
-# - On a same-repo pull request, the workflow posts the Markdown report
-#   as a PR comment (see .github/workflows/security-scan.yml)
-# - The HTML/JSON/Markdown reports upload as build artifacts
-```
-
-**When to use**: Production pipelines, enterprise deployments
-
----
-
-### Pattern 3: Compliance Scanning — Generate SBOMs for Procurement
-
-Many enterprises require SBOMs before using third-party software:
-
-```bash
-# Generate SBOMs for procurement teams.
-# An empty --fail-on-severity disables the CVE thresholds, so no CVE count
-# fails the run. Hardcoded secrets and Dockerfile errors still fail, and so
-# does a scanner that could not run -- the gate never opens on no evidence.
-docker-scan image vendorlib:1.0 \
-  --output-dir ./compliance \
-  --fail-on-severity ""
-
-# Outputs (one file per configured SBOM format):
-# - compliance/sbom_vendorlib_1.0_cyclonedx.json
-# - compliance/sbom_vendorlib_1.0_spdx.json
-# Each lists every component with its version, PURL and declared license.
-# 
-# Hand these to procurement → they verify against their blocklist
-# ✅ Approved or ❌ Rejected before integration
-```
-
-**When to use**: Third-party dependencies, vendor assessment, compliance audits
-
----
-
-### Pattern 4: Hardening Optimization — Find the "Low Fruit"
-
-Understand which packages are actually vulnerable:
-
-```bash
-docker-scan image myapp:latest \
-  --output-dir ./reports
-
-# Which findings are both severe and actually fixable?
-jq '.trivy.vulnerabilities[]
-    | select(.severity=="HIGH" and .is_fixable==true)
-    | {id, package_name, installed_version, fixed_version}' \
-  reports/security_report.json
-
-# Shows you exactly which packages to upgrade first
-# Instead of upgrading everything (breaking changes), 
-# upgrade only what matters for security
-```
-
-**When to use**: Optimization phase, budget-constrained patching
-
----
-
-### Pattern 5: Automated Reporting — Executive Dashboard
-
-Generate reports for non-technical stakeholders:
-
-```bash
-# Scan suite of microservices
-for service in api auth db cache; do
-  docker-scan image myapp-$service:latest \
-    --output-dir reports/$service
-done
-
-# All reports → reports/<service>/
-# Each directory holds security_report.{html,json,md} plus the SBOMs
-```
-
-**When to use**: Executive reports, organizational security posture
-
----
-
-## 🚀 GitHub Actions Integration — Automated Security Gates
 
 Pushes to `main`, `develop` and `release/**`, and pull requests targeting
 `main` or `develop`, run the full scan automatically.
@@ -864,179 +617,221 @@ Adding the `schedule` trigger to the workflow (as shown above) catches retroacti
 
 ---
 
-## 📈 The Real-World Problem This Solves
 
-### Everyone adds a scanner. Almost nobody checks that it still works.
+---
 
-Adding a vulnerability scanner to CI is a solved problem — one step in a YAML
-file. The part nobody checks is the failure mode: **what does the gate report
-when the scanner itself cannot run?**
+## Usage patterns
 
-A scanner that fails to start finds nothing. "Found nothing" and "found no
-problems" are the same number — zero. If the gate reads only that number, a
-broken scanner and a clean image are indistinguishable, and the pipeline shows
-a green check mark either way.
 
-That green check mark is worse than having no scanner at all. No scanner leaves
-you *aware* that container security is unverified. A scanner that fails open
-leaves you confidently wrong, with an artifact trail that says you checked.
+### Pattern 1: Local Development — Scan Before Committing
 
-### The bug we found in this project
-
-This repository's own scanner had exactly that bug. Finding it, proving it, and
-fixing it is the engineering story here.
-
-The original policy check counted findings and nothing else:
-
-```python
-# Only ever looked at counts.
-if sev == "CRITICAL" and result.trivy.critical_count > self.config.critical_threshold:
-    violations.append(...)
-```
-
-`result.trivy.error` was never read. So we pointed the scanner at
-`demo-vulnerable:latest` — an image we had already confirmed carries **22
-CRITICAL CVEs and 5 hardcoded AWS/GitHub credentials** — with the scanning
-tools unavailable:
-
-```console
-$ docker-scan image demo-vulnerable:latest --scan-path examples/vulnerable-app
-
-Step 1/4: Running Trivy CVE scan...
-  ERROR  Trivy scan failed: Required tool 'trivy' not found.
-Step 3/4: Running Gitleaks secret scan...
-  ERROR  Gitleaks scan failed: Required tool 'gitleaks' not found.
-
-✅ Security policy: PASSED
-```
-
-**Zero scans ran. The gate passed.** On an image with 22 critical
-vulnerabilities and five live-looking credentials in it.
-
-### Why this was not a hypothetical
-
-Three separate, ordinary mistakes all reached that same fail-open path — none
-of them requiring an unlucky edge case:
-
-| Trigger | What a user did | What happened |
-|---|---|---|
-| **The project's own setup docs** | `cp .env.example .env`, as `docs/getting-started.md` instructed | That `.env` set `GITLEAKS_CONFIG=.gitleaks.toml` and `HADOLINT_CONFIG=.hadolint.yaml` — **neither file exists in the repo**. Gitleaks exits fatally on an unreadable config. Secret scanning silently stopped running. |
-| **The project's own Docker quickstart** | Ran the `docker run` command from the README | The container runs as uid 10001 but `WORKDIR` was root-owned, so Trivy could not create its relative cache dir: `mkdir .trivy-cache: permission denied`. CVE scanning never started. |
-| **Running on Windows at all** | Installed the tools and ran a scan | Both scanners wrote their JSON to `--output /dev/stdout`, a path that **does not exist on Windows**. Both produced no output on every run. |
-
-Each one produced a confident `✅ PASSED`. The last is the most instructive: the
-scanner was non-functional on an entire operating system, and nothing in the
-output said so.
-
-### Three more defects in the same decision path
-
-Once we were looking at the verdict logic, the rest followed:
-
-- **The verdict contradicted itself three ways in a single run.** Scanning
-  `alpine:3.19` under a CRITICAL-only policy with zero criticals present: the
-  console printed `✅ PASSED`, the JSON report recorded `"passed": false`, and
-  the process exited `1`. Three different answers, three different consumers.
-- **The configured thresholds were decorative.** The exit code came from
-  "zero findings of any severity," so three LOW CVEs in a base image failed the
-  build regardless of `FAIL_ON_SEVERITY` or `CRITICAL_THRESHOLD`. No real image
-  could ever exit `0`, which makes a CI gate permanently red — and a
-  permanently red gate gets switched off.
-- **Dockerfile findings could never fail anything.** Hadolint's results were
-  collected, rendered into all three reports, and then excluded from the policy
-  entirely. A Dockerfile with a hard error-level violation passed.
-
-### What we changed
-
-**One verdict, computed once, before anything reads it.** `evaluate_policy()`
-returns a single `PolicyDecision`, attached to the result *before* any report is
-written. The console, the HTML/JSON/Markdown reports and the exit code all read
-that one object, so they cannot disagree. An unevaluated decision is never a
-pass, so a crash between scanning and reporting cannot read as success.
-
-**The gate fails closed.** Every per-tool result now carries both an `error`
-string and a `ran` flag. Any scanner that did not run is a policy violation that
-names the tool and the reason:
-
-```console
-❌ Security policy: FAILED
-  • scanner did not run (Trivy CVE scan: Required tool 'trivy' not found...)
-  • scanner did not run (Gitleaks secret scan: Required tool 'gitleaks' not found...)
-
-Note: zero findings from a scanner that failed to run is not evidence of a
-clean image.
-```
-
-**The policy decides, not the raw counts.** `passed` reflects only the
-configured thresholds, so LOW CVEs in a base image no longer fail a build unless
-you ask them to. A separate `is_clean` flag carries the stricter "nothing at all
-was found" fact, so the two questions stop being confused for each other.
-
-**And the three triggers are gone at the source:** scanners write to temp files
-instead of `/dev/stdout`, the container sets an absolute writable
-`TRIVY_CACHE_DIR` owned by the runtime user, and `.env.example` no longer points
-at files that do not exist.
-
-### Verify the fix yourself
-
-The regression is pinned by tests that fail if the gate ever opens on no
-evidence again — `tests/test_scanner.py::TestFailClosedPolicy` and
-`tests/test_cli.py::test_image_missing_tool_exits_one_not_zero`:
+Catch vulnerabilities before they reach your team:
 
 ```bash
-docker build -t security-scanner -f docker/Dockerfile . && docker run --rm -e TRIVY_PATH=/nonexistent security-scanner image alpine:3.19 --no-sbom; echo "exit=$?"
+# Scan the image you just built
+docker build -t myapp:dev .
+docker-scan image myapp:dev
+
+# If CRITICAL CVEs found:
+# ❌ Exit code 1, scan fails
+# Fix the Dockerfile, rebuild, rescan
 ```
 
-Before: `✅ Security policy: PASSED`, exit `1` (for an unrelated reason).
-After: `❌ Security policy: FAILED`, exit `1`, naming the tool that did not run.
+**When to use**: Daily development, pre-commit checks
 
-### Measured outcomes
+---
 
-Every number below is reproducible from a clean clone:
+### Pattern 2: Production Gates — CI/CD Integration
 
-| | Before | After |
-|---|---|---|
-| Scan with all tools broken | `✅ PASSED` | `❌ FAILED`, names each tool |
-| Verdict consistency | console / report / exit code disagreed | one `PolicyDecision`, all three agree |
-| Can a real image pass? | **No** — any single LOW CVE failed the build | Yes, per the configured policy |
-| Dockerfile errors gate the build | No | Yes |
-| Works on Windows | No — `/dev/stdout`, plus a `UnicodeEncodeError` crash | Yes |
-| CI quality gates passing | **0 of 5** (pipeline had never been green) | **5 of 5** |
-| Tests / coverage | 44 passing, 1 failing, 63% | **272 passing, 96.5%** |
-| `examples/secure-app` | **did not build** (missing `requirements.txt`) | builds; 0 CRITICAL, 0 lint issues, 0 secrets |
-| JSON report (6,186-CVE image) | 8.7 MB, unbounded | 1.6 MB, capped, summary still complete |
-| Docker build context | 237 MB | **380 KB** |
-| Runtime dependencies | 24 (incl. pytest, black, mypy, pylint) | **5** |
-| Secret redaction | `mask_secret("abc")` → `abc[REDACTED]` | fixed-width mask, no plaintext, length hidden |
+Every merge to main must pass security gates:
 
-### The transferable lesson
+```bash
+# In your CI/CD (GitHub Actions, GitLab CI, Jenkins, etc.)
+docker build -t myapp:${GITHUB_SHA} .
+docker-scan image myapp:${GITHUB_SHA}
 
-> **A security control that fails open is not a weak control. It is a liability,
-> because it manufactures evidence that the check was performed.**
+# If this fails:
+# - The step exits 1, so the job fails and deployment is blocked
+# - On a same-repo pull request, the workflow posts the Markdown report
+#   as a PR comment (see .github/workflows/security-scan.yml)
+# - The HTML/JSON/Markdown reports upload as build artifacts
+```
 
-This is why the gate now treats "the scanner could not run" as a failure rather
-than a quiet zero, why the verdict is computed exactly once, and why
-`FAIL_ON_SCANNER_ERROR` defaults to `true` and has to be switched off
-deliberately. It is the kind of bug that does not announce itself: everything
-is green, the reports render, the artifacts upload, and nothing was ever
-checked.
+**When to use**: Production pipelines, enterprise deployments
 
-### How this compares to the alternatives
+---
 
-Honest trade-offs, on properties you can verify rather than vendor pricing:
+More recipes — SBOMs for procurement, triaging what to patch first, and scanning
+a set of services — are in [docs/usage.md](docs/usage.md).
 
-| | This scanner | Hand-rolled CI steps | Hosted scanning platform |
-|---|---|---|---|
-| **Checks** | CVEs, secrets, Dockerfile lint, SBOM in one pass | whatever you wire up | CVEs + SBOM; secrets vary |
-| **Verdict** | one policy, fails closed, exit code `0`/`1`/`2` | per-step exit codes you must combine yourself | platform policy engine |
-| **Behaviour when a scan breaks** | **fails closed and names the tool** | typically fails open — the usual bug | platform-dependent |
-| **Where findings live** | HTML + JSON + Markdown next to the build | step logs | the vendor's dashboard |
-| **Runs offline / air-gapped** | yes (`TRIVY_SKIP_UPDATE=true`) | yes | no |
-| **Cost** | free; runs on existing CI | free | licensed |
-| **You own the policy** | yes, in `.env` / flags | yes | within what the vendor exposes |
+---
 
-Use a hosted platform if you need fleet-wide dashboards, drift tracking and
-someone to call. Use this if you want a build-time gate you can read end to
-end, run offline, and reason about — including what it does when it breaks.
+## Limitations
+
+Known and deliberate. None of these are bugs; they are the edges of what the
+tool can honestly claim.
+
+**Gitleaks is rule-based, so it misses unstructured secrets.** It matches
+recognisable credential shapes — cloud keys, prefixed provider tokens, private
+key blocks. On the bundled vulnerable app it finds 5 of the planted secrets and
+misses two: the plain `DB_PASSWORD = "supersecretpassword123!"` and the example
+Slack webhook. A password in a variable looks like any other string. Keep using
+a secrets manager; this is a net, not a guarantee.
+
+**Hadolint only reads the Dockerfile as text.** It never builds or runs
+anything, so it cannot know whether a `RUN` command actually does what it
+appears to, and it does not detect secrets hardcoded in `ENV` instructions —
+Gitleaks covers that. Its rules overlap with the CIS Docker Benchmark but do not
+implement it.
+
+**CVE counts are a moving target.** They change as advisories are published and
+as base images are rebuilt, with no commit to this repository. The same
+`examples/vulnerable-app` reported 22 CRITICAL in October 2026 and 0 on
+2026-12-15. Treat any number on this page as a dated snapshot, and treat a
+passing scan as "passing against today's database".
+
+**Severity is the distribution's opinion, not the CVSS score.** A finding can
+carry CVSS 8.1 and still be MEDIUM because the vendor assessed it that way in
+their distribution. The policy gates on severity, so it inherits that judgement.
+
+**Scanning a local image needs Docker socket access.** The container runs as uid
+10001, so it must join the socket's group (`--group-add`) or Trivy cannot
+inspect an image that exists only in your local daemon. Images pulled from a
+registry need no socket at all.
+
+**The scanners run sequentially**, so wall-clock time is roughly the sum of the
+three plus SBOM generation. Trivy's database download dominates a cold run.
+
+**This is a build-time gate, not runtime security.** It says nothing about what
+a container does once it is running.
+
+---
+
+
+---
+
+## Installation and configuration
+### Option 1: Docker (no local tool install)
+
+The image bundles pinned builds of Trivy, Hadolint and Gitleaks and runs as a
+non-root user (uid 10001). Build it from the repository root -- the build
+context must include `src/`:
+
+```bash
+docker build -t security-scanner -f docker/Dockerfile .
+```
+
+**Scanning an image from a registry** needs no Docker socket at all:
+
+```bash
+docker run --rm -v "$(pwd)/reports:/reports" security-scanner image nginx:1.25
+```
+
+**Scanning an image that exists only in your local Docker daemon** needs access
+to the socket. Because the container runs as a non-root user, it must also join
+the group that owns the socket, or Trivy cannot inspect the image:
+
+```bash
+docker run --rm --group-add "$(stat -c '%g' /var/run/docker.sock)" -v /var/run/docker.sock:/var/run/docker.sock -v "$(pwd)/reports:/reports" security-scanner image myapp:latest
+```
+
+Without `--group-add`, Trivy reports `permission denied while trying to connect
+to the Docker API`, and the scan **fails** instead of reporting a clean image.
+If you would rather not expose the socket, push the image to a registry and
+scan it by reference.
+
+To lint a Dockerfile or scan a source tree, mount it read-only:
+
+```bash
+docker run --rm -v "$(pwd):/scan-target:ro" -v "$(pwd)/reports:/reports" security-scanner dockerfile /scan-target/Dockerfile
+```
+
+### Option 2: Manual Installation (Full Control)
+
+**Step 1: install the three tools**
+
+These are the exact versions pinned in [`docker/Dockerfile`](docker/Dockerfile)
+and installed by CI, so a local run matches a CI run.
+
+macOS:
+
+```bash
+brew install trivy hadolint gitleaks
+```
+
+Linux (x86_64) — pinned release binaries:
+
+```bash
+TRIVY_VERSION=0.75.0 HADOLINT_VERSION=2.12.0 GITLEAKS_VERSION=8.18.4; \
+curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+  | sudo tar -xz -C /usr/local/bin trivy && \
+sudo curl -fsSL -o /usr/local/bin/hadolint \
+  "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-Linux-x86_64" && \
+sudo chmod +x /usr/local/bin/hadolint && \
+curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+  | tar -xz gitleaks && sudo mv gitleaks /usr/local/bin/
+```
+
+> `apt-get install trivy` does **not** work on a stock Ubuntu — Trivy is not in
+> the default archives. Use the pinned binary above, or add Aqua Security's
+> repository first:
+>
+> ```bash
+> sudo apt-get install -y wget gnupg
+> wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
+>   | gpg --dearmor | sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
+> echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+>   | sudo tee /etc/apt/sources.list.d/trivy.list
+> sudo apt-get update && sudo apt-get install -y trivy
+> ```
+>
+> That repository tracks the latest release rather than the pinned one, so the
+> version you get will drift from CI.
+
+**Step 2: install the scanner**
+
+```bash
+git clone https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner.git
+cd Automated-Docker-Image-Security-Scanner
+pip install -e .
+```
+
+`pip install -e .` already installs the five runtime dependencies; a separate
+`pip install -r requirements.txt` is not needed. For the test and lint tooling
+as well, use `pip install -e ".[dev]"`.
+
+**Step 3: Verify installation**
+```bash
+docker-scan --help
+docker-scan image nginx:1.25 --no-sbom
+```
+
+### Environment Configuration
+
+Create a `.env` file to customize behavior:
+
+```bash
+# Severity levels that fail the pipeline
+FAIL_ON_SEVERITY=CRITICAL,HIGH
+
+# 0 = any critical CVE fails; 10 = up to 10 allowed
+CRITICAL_THRESHOLD=0
+
+# Report formats (comma-separated)
+REPORT_FORMATS=html,json,markdown
+
+# SBOM standards
+SBOM_FORMATS=cyclonedx,spdx
+
+# Output directory
+REPORT_OUTPUT_DIR=./reports
+```
+
+See [Configuration Guide](docs/configuration.md) for all available options.
+
+---
+
+---
 
 ## Reproduce this
 
@@ -1167,76 +962,154 @@ without running anything:
 
 ---
 
-## Limitations
-
-Known and deliberate. None of these are bugs; they are the edges of what the
-tool can honestly claim.
-
-**Gitleaks is rule-based, so it misses unstructured secrets.** It matches
-recognisable credential shapes — cloud keys, prefixed provider tokens, private
-key blocks. On the bundled vulnerable app it finds 5 of the planted secrets and
-misses two: the plain `DB_PASSWORD = "supersecretpassword123!"` and the example
-Slack webhook. A password in a variable looks like any other string. Keep using
-a secrets manager; this is a net, not a guarantee.
-
-**Hadolint only reads the Dockerfile as text.** It never builds or runs
-anything, so it cannot know whether a `RUN` command actually does what it
-appears to, and it does not detect secrets hardcoded in `ENV` instructions —
-Gitleaks covers that. Its rules overlap with the CIS Docker Benchmark but do not
-implement it.
-
-**CVE counts are a moving target.** They change as advisories are published and
-as base images are rebuilt, with no commit to this repository. The same
-`examples/vulnerable-app` reported 22 CRITICAL in October 2026 and 0 on
-2026-12-15. Treat any number on this page as a dated snapshot, and treat a
-passing scan as "passing against today's database".
-
-**Severity is the distribution's opinion, not the CVSS score.** A finding can
-carry CVSS 8.1 and still be MEDIUM because the vendor assessed it that way in
-their distribution. The policy gates on severity, so it inherits that judgement.
-
-**Scanning a local image needs Docker socket access.** The container runs as uid
-10001, so it must join the socket's group (`--group-add`) or Trivy cannot
-inspect an image that exists only in your local daemon. Images pulled from a
-registry need no socket at all.
-
-**The scanners run sequentially**, so wall-clock time is roughly the sum of the
-three plus SBOM generation. Trivy's database download dominates a cold run.
-
-**This is a build-time gate, not runtime security.** It says nothing about what
-a container does once it is running.
 
 ---
 
-## See it in CI
+## How it works
 
-The same checks run on every push to `main`, `develop` and `release/**`, and on
-every pull request targeting `main` or `develop`
-([`.github/workflows/security-scan.yml`](.github/workflows/security-scan.yml)):
+### Pipeline Stages
 
-| Job | What it proves |
-|-----|----------------|
-| `lint` | `black`, `isort`, `flake8` and `mypy` all pass, using the settings in `pyproject.toml` / `.flake8` |
-| `test` | The suite passes on Python 3.10, 3.11 and 3.12, with coverage at or above 85% |
-| `build-scanner-image` | `docker/Dockerfile` builds, all three tools run inside it, the container is non-root, and the Trivy cache directory is writable by that user |
-| `security-scan` | Both example images are built and scanned end to end |
-| `summary` | Fails the workflow if any job above did not succeed |
+**Stage 1: Inputs**
+```text
+image reference        (required)  e.g. demo-vulnerable:latest
+--dockerfile <path>    (optional)  linted by Hadolint; must exist
+--scan-path <dir>      (optional)  searched for secrets; must exist
+```
 
-**The gate is asserted, not assumed.** The `security-scan` job records
-`docker-scan`'s exit code and fails if it is not what that image is supposed to
-produce. For `examples/vulnerable-app` the expected code is `1`: if a
-deliberately vulnerable image ever exits `0`, the gate has stopped working and
-CI goes red even though the scan "succeeded". It also asserts, from the JSON
-report, that every scanner ran, that the vulnerable app yields secrets and
-Dockerfile findings, and that the secure app yields neither.
+The scanner does not inspect the image itself at this stage. It checks that the
+Dockerfile and scan paths exist (raising `DockerfileNotFoundError` or
+`ScanPathNotFoundError` if not) and hands the image reference to Trivy as a
+string. Pulling, layer walking and OS detection are all Trivy's job.
 
-Base-image CVE counts are deliberately **not** asserted — they change with
-upstream advisories rather than with this repository, so gating on them would
-turn CI red for reasons no commit here could fix.
+**Stage 2: Security scanning (sequential)**
+
+The three tools run one after another, in this order. There is no threading or
+multiprocessing anywhere in the codebase, which is why the console output is
+numbered `Step 1/4` through `Step 4/4`.
+
+```text
+Trivy CVE scan  ->  Hadolint lint  ->  Gitleaks secrets  ->  SBOM  ->  aggregate
+```
+
+Each step is independent: if one fails, the others still run, and the failure is
+recorded against that tool rather than aborting the pipeline.
+
+**Stage 3: Policy decision**
+
+One `PolicyDecision`, produced by `SecurityScanner.evaluate_policy()`. With the
+defaults shipped in the code:
+
+```text
+Aggregated results
+        |
+        +-- any scanner failed to run?            -> FAIL   (FAIL_ON_SCANNER_ERROR=true)
+        +-- CRITICAL CVEs  >  0                   -> FAIL   (CRITICAL_THRESHOLD=0)
+        +-- HIGH CVEs      > 10                   -> FAIL   (HIGH_THRESHOLD=10)
+        +-- any hardcoded secret                  -> FAIL
+        +-- any Hadolint error-level finding      -> FAIL   (FAIL_ON_DOCKERFILE_ERRORS=true)
+        |
+        +-- otherwise                             -> PASS
+```
+
+MEDIUM and LOW CVEs do not fail the build unless you add them to
+`FAIL_ON_SEVERITY`. Setting `HIGH_THRESHOLD=0` disables the HIGH check
+altogether rather than making it stricter.
+
+**Stage 4: Report Generation**
+```text
+HTML Dashboard  ← For security teams to review
+JSON Structured ← For CI/CD integration
+Markdown Summary ← For GitHub PR comments
+SBOM Artifacts ← For compliance & procurement
+```
+
+### Key Design Decisions
+
+**Why these three tools?**
+- **Trivy** — open source, scans both OS packages and language dependencies,
+  and also emits CycloneDX and SPDX SBOMs. One tool covers two jobs here, which
+  is why there is no separate SBOM tool in this project.
+- **Hadolint** — a widely used Dockerfile linter. Its rules overlap with the
+  CIS Docker Benchmark but do not implement it.
+- **Gitleaks** — an open-source, rule-based secret scanner that can scan a
+  plain directory with no git history (`--no-git`), which is what a build
+  context usually is.
+
+**Why orchestrate them?**
+- One run instead of three, over the same image and build context.
+- One verdict, from one policy, instead of three exit codes to combine by hand.
+- One set of reports covering all three tools, in HTML, JSON and Markdown.
+- Each tool's result is kept separate, so a failure is attributable to the tool
+  that produced it.
+
+**Why generate SBOMs**
+- U.S. Executive Order 14028 drove SBOM requirements for software sold to the
+  US government, and those requirements have since spread to other buyers.
+- Log4Shell showed the practical value: the first question was "do we ship this
+  library, and at what version?", which an inventory answers in seconds.
+- Generating an SBOM is not a compliance attestation. It produces an artifact an
+  assessor will ask for; it does not by itself make you compliant with anything.
+
+### The actual flow
+
+`SecurityScanner.scan_image()` in
+[`src/docker_security_scanner/scanner.py`](src/docker_security_scanner/scanner.py)
+runs these steps in order. The scanner does not compute CVSS scores or
+exploitability; it reads what Trivy reports and applies the configured policy.
+
+```text
+SecurityScanner.scan_image(image, dockerfile_path, scan_path, output_dir)
+  1. TrivyScanner.scan(image)          -> TrivyScanResult  (CVEs; CVSS read from Trivy)
+  2. HadolintScanner.scan(dockerfile)  -> HadolintResult   (skipped if no --dockerfile)
+  3. GitleaksScanner.scan(scan_path)   -> GitleaksResult
+  4. SBOMGenerator.generate_all(image) -> list[SBOMResult] (skipped with --no-sbom)
+  5. SecurityScanner.evaluate_policy() -> PolicyDecision   <- the only verdict
+  6. ReportGenerator.generate_all()    -> html / json / markdown
+```
+
+Each of steps 1-4 is wrapped so that a tool which cannot run records an `error`
+and sets `ran = False`, rather than aborting the pipeline. Step 5 then treats
+any such error as a policy violation. Step 5 runs **before** step 6, so every
+report and the process exit code read the same `PolicyDecision`.
 
 ---
 
-## 📁 Repository Structure
+
+---
+
+## Project
+
+
+### Quality Metrics
+
+| Metric | Status | Enforced by |
+|--------|--------|-------------|
+| **Test coverage** | 96.61% (278 tests), minimum 85% | `fail_under` in `pyproject.toml`, and `--cov-fail-under=85` in CI |
+| **Formatting** | clean | `black --check` |
+| **Import order** | clean | `isort --check-only` |
+| **Lint** | clean | `flake8` |
+| **Type check** | clean | `mypy src/` |
+
+Every row is a CI step that fails the build, and all five read their settings
+from `pyproject.toml` / `.flake8`, so a local run and a CI run cannot disagree.
+
+### Performance
+
+Wall-clock time is dominated by Trivy's vulnerability-database download on a
+cold cache and by image size, not by this scanner. For reference, on a warm
+cache:
+
+```text
+alpine:3.19  (1 layer,  10 CVEs)    ~25 s  including DB check
+ubuntu-based (5 layers, 6186 CVEs)  ~70 s  including both SBOMs
+```
+
+Set `TRIVY_CACHE_DIR` to a persistent, writable path and cache it between CI
+runs — that is the single biggest win. `TRIVY_SKIP_UPDATE=true` skips the
+database refresh entirely for air-gapped runs.
+
+---
+
 
 ```text
 docker-security-scanner/
@@ -1301,7 +1174,6 @@ docker-security-scanner/
 
 ---
 
-## 🏛️ Compliance & Standards
 
 ### Regulatory Alignment
 
@@ -1333,7 +1205,6 @@ All answers backed by automated, auditable evidence.
 
 ---
 
-## 🤝 Contributing
 
 We welcome contributions from everyone — security engineers, DevOps practitioners, open source enthusiasts.
 
@@ -1358,67 +1229,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines, code quality standar
 
 ---
 
-## 📊 Project Metrics
-
-### Quality Metrics
-
-| Metric | Status | Enforced by |
-|--------|--------|-------------|
-| **Test coverage** | 96.61% (278 tests), minimum 85% | `fail_under` in `pyproject.toml`, and `--cov-fail-under=85` in CI |
-| **Formatting** | clean | `black --check` |
-| **Import order** | clean | `isort --check-only` |
-| **Lint** | clean | `flake8` |
-| **Type check** | clean | `mypy src/` |
-
-Every row is a CI step that fails the build, and all five read their settings
-from `pyproject.toml` / `.flake8`, so a local run and a CI run cannot disagree.
-
-### Performance
-
-Wall-clock time is dominated by Trivy's vulnerability-database download on a
-cold cache and by image size, not by this scanner. For reference, on a warm
-cache:
-
-```text
-alpine:3.19  (1 layer,  10 CVEs)    ~25 s  including DB check
-ubuntu-based (5 layers, 6186 CVEs)  ~70 s  including both SBOMs
-```
-
-Set `TRIVY_CACHE_DIR` to a persistent, writable path and cache it between CI
-runs — that is the single biggest win. `TRIVY_SKIP_UPDATE=true` skips the
-database refresh entirely for air-gapped runs.
-
----
-
-## 🚀 Get Started Now
-
-### Option 1: Integrate Into Your Pipeline
-See [GitHub Actions Integration](#-github-actions-integration--automated-security-gates) above.
-
-### Option 2: Learn From Examples
-```bash
-git clone https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner.git
-cd Automated-Docker-Image-Security-Scanner/examples
-# See what bad looks like
-docker build -t vuln-app:latest vulnerable-app/
-docker-scan image vuln-app:latest
-```
-
----
-
-## 📚 Learn More
-
-| Want to... | Go to... |
-|-----------|----------|
-| **Use the scanner** | [Getting Started](docs/getting-started.md) |
-| **Configure policies** | [Configuration Guide](docs/configuration.md) |
-| **Understand architecture** | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| **Contribute code** | [CONTRIBUTING.md](CONTRIBUTING.md) |
-| **Report security issue** | [SECURITY.md](SECURITY.md) |
-
----
-
-## 🌟 Acknowledgments
+### Acknowledgments
 
 This project is a thin orchestration layer over other people's work:
 - **[Trivy](https://github.com/aquasecurity/trivy)** — vulnerability scanner and
