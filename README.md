@@ -255,17 +255,23 @@ Prevents hardcoded credentials in image layers:
 - **Secret values are never written to a report** — every finding is emitted
   through a fixed-width mask that reveals neither the plaintext nor its length
 
-**Detects**:
-- AWS Access Keys, Azure Storage Keys, GCP Service Accounts
-- GitHub, Slack, Discord, PagerDuty, Datadog tokens
-- SSH/PEM private keys, GPG keys
-- Database connection strings, API endpoints
-- High-entropy strings (tokens, hashed secrets)
+**Detects** (Gitleaks' default rule set — structured, recognisable credentials):
+- Cloud provider keys, e.g. AWS access keys
+- Provider tokens with a known prefix or shape, e.g. GitHub tokens
+- Private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
+- Long high-entropy strings that match its generic rules
 
-> **Detection is rule-based, not exhaustive.** On the bundled vulnerable app
-> Gitleaks finds the AWS keys and the GitHub token but not the plain
-> `DB_PASSWORD` string or the example Slack webhook. Treat it as a strong net,
-> not a guarantee — and keep using a secrets manager.
+**Does not reliably detect**:
+- A plain password in a variable, e.g. `DB_PASSWORD = "supersecretpassword123!"`
+- A password embedded in a connection string, e.g. a `DATABASE_URL`
+- API endpoints and hostnames — these are not credentials and Gitleaks does not
+  flag them
+
+> **Detection is rule-based, not exhaustive.** On the bundled vulnerable app it
+> finds 5 of the planted secrets — the three AWS keys and two GitHub tokens —
+> and misses the plain `DB_PASSWORD` and the example Slack webhook. Treat it as
+> a strong net for structured credentials, not a guarantee, and keep using a
+> secrets manager.
 
 ### SBOM Generation
 
@@ -283,19 +289,34 @@ An SBOM in these formats is a prerequisite for most supply-chain policies
 (including the inventory requirements referenced by U.S. Executive Order 14028),
 but generating one is not by itself a compliance attestation.
 
-**Example Output**:
+**Example output** — a real component from
+`sbom_demo-vulnerable_latest_cyclonedx.json`, produced by the run recorded in
+[Verified results](#verified-results):
+
 ```json
 {
   "bomFormat": "CycloneDX",
-  "components": 487,
-  "licenses": {
-    "MIT": 156,
-    "Apache-2.0": 89,
-    "GPL-3.0": 12,
-    "Proprietary": 3
-  }
+  "specVersion": "1.7",
+  "components": [
+    {
+      "type": "library",
+      "name": "apt",
+      "version": "3.2.1ubuntu0.1",
+      "purl": "pkg:deb/ubuntu/apt@3.2.1ubuntu0.1?arch=amd64&distro=ubuntu-26.04",
+      "licenses": [
+        { "license": { "id": "GPL-2.0-or-later" } },
+        { "license": { "id": "BSD-3-Clause" } },
+        { "license": { "id": "MIT" } }
+      ]
+    }
+  ]
 }
 ```
+
+That run produced 158 components for the vulnerable image. The most common
+declared licenses across them were GPL-2.0-only (85), GPL-2.0-or-later (68),
+BSD-3-Clause (54), GPL-3.0-only (46) and MIT (40); a component can declare more
+than one, so these do not sum to the component count.
 
 ---
 
@@ -303,16 +324,17 @@ but generating one is not by itself a compliance attestation.
 
 ### Pipeline Stages
 
-**Stage 1: Image Preparation**
+**Stage 1: Inputs**
 ```text
-Input: Docker Image + Dockerfile + Source Code
-              ↓
-      1. Image metadata extraction
-      2. Dockerfile parsing and validation
-      3. Layer history analysis
-              ↓
-      Ready for scanning
+image reference        (required)  e.g. demo-vulnerable:latest
+--dockerfile <path>    (optional)  linted by Hadolint; must exist
+--scan-path <dir>      (optional)  searched for secrets; must exist
 ```
+
+The scanner does not inspect the image itself at this stage. It checks that the
+Dockerfile and scan paths exist (raising `DockerfileNotFoundError` or
+`ScanPathNotFoundError` if not) and hands the image reference to Trivy as a
+string. Pulling, layer walking and OS detection are all Trivy's job.
 
 **Stage 2: Security Scanning (Parallelized Design)**
 ```text
@@ -344,41 +366,52 @@ SBOM Artifacts ← For compliance & procurement
 
 ### Key Design Decisions
 
-**Why These Three Tools?**
-- **Trivy** — Only tool recommended by CISA, Docker Official, Kubernetes, AWS.
-- **Hadolint** — The de facto Dockerfile linter; its rules overlap substantially with the CIS Docker Benchmark.
-- **Gitleaks** — Built by Zack Rice, widely adopted in enterprise pipelines.
+**Why these three tools?**
+- **Trivy** — open source, scans both OS packages and language dependencies,
+  and also emits CycloneDX and SPDX SBOMs. One tool covers two jobs here, which
+  is why there is no separate SBOM tool in this project.
+- **Hadolint** — a widely used Dockerfile linter. Its rules overlap with the
+  CIS Docker Benchmark but do not implement it.
+- **Gitleaks** — an open-source, rule-based secret scanner that can scan a
+  plain directory with no git history (`--no-git`), which is what a build
+  context usually is.
 
-**Why Orchestrate?**
-- Independent results → easier debugging if one tool fails.
-- Unified reporting → single pane of glass for security posture.
-- Enterprise-grade policy enforcement across all dimensions simultaneously.
+**Why orchestrate them?**
+- One run instead of three, over the same image and build context.
+- One verdict, from one policy, instead of three exit codes to combine by hand.
+- One set of reports covering all three tools, in HTML, JSON and Markdown.
+- Each tool's result is kept separate, so a failure is attributable to the tool
+  that produced it.
 
-**Why SBOM is Mandatory?**
-- U.S. Executive Order 14028 drove the SBOM requirements now common in government contracts.
-- Increasing enterprise compliance requirement (AWS, Google Cloud, Azure all require).
-- SolarWinds/Log4j showed why software inventory matters.
+**Why generate SBOMs**
+- U.S. Executive Order 14028 drove SBOM requirements for software sold to the
+  US government, and those requirements have since spread to other buyers.
+- Log4Shell showed the practical value: the first question was "do we ship this
+  library, and at what version?", which an inventory answers in seconds.
+- Generating an SBOM is not a compliance attestation. It produces an artifact an
+  assessor will ask for; it does not by itself make you compliant with anything.
 
-### Scanning Algorithm (Technical Detail)
+### The actual flow
 
-```python
-def scan_image(image_ref: str) -> ScanResult:
-    """
-    1. Extract image metadata (OS, distro, version)
-    2. Analyze target artifacts
-    3. For each vulnerability database / rule engine:
-        - Load definitions
-        - Match installed packages/code against data
-        - Calculate CVSS scores and exploitability
-    4. Aggregate results with configurable severity thresholds
-    5. Apply organization security policy
-    6. Generate reports in multiple formats
-    
-    Time Complexity: O(n * m) where:
-        n = number of packages/lines in image
-        m = size of rule database (constant)
-    """
+`SecurityScanner.scan_image()` in
+[`src/docker_security_scanner/scanner.py`](src/docker_security_scanner/scanner.py)
+runs these steps in order. The scanner does not compute CVSS scores or
+exploitability; it reads what Trivy reports and applies the configured policy.
+
+```text
+SecurityScanner.scan_image(image, dockerfile_path, scan_path, output_dir)
+  1. TrivyScanner.scan(image)          -> TrivyScanResult  (CVEs; CVSS read from Trivy)
+  2. HadolintScanner.scan(dockerfile)  -> HadolintResult   (skipped if no --dockerfile)
+  3. GitleaksScanner.scan(scan_path)   -> GitleaksResult
+  4. SBOMGenerator.generate_all(image) -> list[SBOMResult] (skipped with --no-sbom)
+  5. SecurityScanner.evaluate_policy() -> PolicyDecision   <- the only verdict
+  6. ReportGenerator.generate_all()    -> html / json / markdown
 ```
+
+Each of steps 1-4 is wrapped so that a tool which cannot run records an `error`
+and sets `ran = False`, rather than aborting the pipeline. Step 5 then treats
+any such error as a policy violation. Step 5 runs **before** step 6, so every
+report and the process exit code read the same `PolicyDecision`.
 
 ---
 
@@ -503,9 +536,10 @@ docker build -t myapp:${GITHUB_SHA} .
 docker-scan image myapp:${GITHUB_SHA}
 
 # If this fails:
-# - Deployment is blocked ✋
-# - Developer gets PR comment with security issues
-# - CISO gets dashboard update
+# - The step exits 1, so the job fails and deployment is blocked
+# - On a same-repo pull request, the workflow posts the Markdown report
+#   as a PR comment (see .github/workflows/security-scan.yml)
+# - The HTML/JSON/Markdown reports upload as build artifacts
 ```
 
 **When to use**: Production pipelines, enterprise deployments
@@ -569,8 +603,8 @@ for service in api auth db cache; do
     --output-dir reports/$service
 done
 
-# All reports → reports/
-# Share HTML dashboards, email to CTO/CISO
+# All reports → reports/<service>/
+# Each directory holds security_report.{html,json,md} plus the SBOMs
 ```
 
 **When to use**: Executive reports, organizational security posture
@@ -579,7 +613,8 @@ done
 
 ## 🚀 GitHub Actions Integration — Automated Security Gates
 
-Every push and pull request automatically runs through security checks. **No manual review, no bottlenecks.**
+Pushes to `main`, `develop` and `release/**`, and pull requests targeting
+`main` or `develop`, run the full scan automatically.
 
 ### Quick Integration (Copy-Paste)
 
@@ -1214,11 +1249,18 @@ docker-scan image vuln-app:latest
 
 ## 🌟 Acknowledgments
 
-This project stands on the shoulders of giants:
-- **Trivy** — CVE database by Aqua Security, trusted by Docker, Kubernetes, AWS
-- **Hadolint** — Dockerfile linter
-- **Gitleaks** — Secret scanning by Zack Rice, adopted enterprise-wide
-- **CycloneDX** — SBOM standard maintained by OWASP
+This project is a thin orchestration layer over other people's work:
+- **[Trivy](https://github.com/aquasecurity/trivy)** — vulnerability scanner and
+  SBOM generator, by Aqua Security (Apache-2.0)
+- **[Hadolint](https://github.com/hadolint/hadolint)** — Dockerfile linter,
+  which embeds ShellCheck for `RUN` bodies (GPL-3.0)
+- **[Gitleaks](https://github.com/gitleaks/gitleaks)** — secret scanner, by
+  Zachary Rice (MIT)
+- **[CycloneDX](https://cyclonedx.org/)** and
+  **[SPDX](https://spdx.dev/)** — the two SBOM formats emitted here
+
+All detection logic belongs to those tools. This project contributes the
+orchestration, the policy decision and the reporting.
 
 
 <div align="center">
