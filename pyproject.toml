@@ -39,6 +39,9 @@ source = ["docker_security_scanner"]
 branch = true
 
 [tool.coverage.report]
+# Same minimum the CI job passes as --cov-fail-under, so `pytest --cov`
+# locally enforces exactly what CI enforces.
+fail_under = 85
 exclude_also = [
     "if TYPE_CHECKING:",
     "raise NotImplementedError",

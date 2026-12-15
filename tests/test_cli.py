@@ -430,3 +430,60 @@ class TestCli:
             ],
         )
         assert res.exit_code == EXIT_POLICY_VIOLATION
+
+
+class TestConfigurationErrors:
+    """A misconfiguration must exit 2 (no verdict), never 1 (policy violated).
+
+    Regression: an unknown REPORT_FORMATS value used to escape generate_all as
+    a bare ValueError *after* the scan had already run. Click turned that into
+    exit 1 with a traceback, which a CI gate cannot tell apart from a genuine
+    policy violation.
+    """
+
+    def test_unknown_report_format_exits_two(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("REPORT_FORMATS", "json,pdf")
+        res = CliRunner().invoke(cli, ["image", "demo:latest", "--no-sbom"])
+        assert res.exit_code == EXIT_SCANNER_ERROR
+        assert "Configuration error" in res.output
+        assert "pdf" in res.output
+
+    def test_unknown_sbom_format_exits_two(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SBOM_FORMATS", "cyclonedx,swid")
+        res = CliRunner().invoke(cli, ["image", "demo:latest"])
+        assert res.exit_code == EXIT_SCANNER_ERROR
+        assert "Configuration error" in res.output
+
+    def test_bad_format_is_caught_before_any_scan_runs(
+        self, stub_tools, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Fail fast: the typo must not cost a full scan first."""
+        scanned: list[str] = []
+
+        class _Trivy:
+            def __init__(self, config): ...
+
+            def scan(self, image):
+                scanned.append(image)
+                return TrivyScanResult(image=image)
+
+        monkeypatch.setattr(scanner_module, "TrivyScanner", _Trivy)
+        monkeypatch.setenv("REPORT_FORMATS", "json,pdf")
+
+        res = CliRunner().invoke(
+            cli, ["image", "demo:latest", "--no-sbom", "--output-dir", str(tmp_path)]
+        )
+
+        assert res.exit_code == EXIT_SCANNER_ERROR
+        assert scanned == [], "config was validated only after scanning"
+
+    def test_non_numeric_threshold_exits_two(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("CRITICAL_THRESHOLD", "lots")
+        res = CliRunner().invoke(cli, ["image", "demo:latest"])
+        assert res.exit_code == EXIT_SCANNER_ERROR
+
+    def test_valid_formats_are_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("REPORT_FORMATS", "html,json,markdown")
+        monkeypatch.setenv("SBOM_FORMATS", "cyclonedx,spdx")
+        res = CliRunner().invoke(cli, ["--help"])
+        assert res.exit_code == EXIT_OK

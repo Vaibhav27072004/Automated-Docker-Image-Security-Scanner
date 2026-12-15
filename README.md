@@ -68,23 +68,43 @@ fail your build unless you say so. `FAIL_ON_SEVERITY` and the thresholds are
 the only thing that sets the verdict, and a separate `is_clean` flag carries the
 stricter "nothing at all was found" fact so the two never get confused.
 
-### What the demo images actually produce
+### Verified results
 
-Run against the two bundled examples (counts move as upstream advisories land,
-so treat them as a snapshot, not a promise):
+Both bundled examples, scanned with the shipped defaults.
+
+> Snapshot from **2026-12-15**, Trivy **0.75.0**, vulnerability DB built
+> **2026-12-15 07:15 UTC**. CVE counts move as advisories land and as the
+> `ubuntu:latest` base is rebuilt, so re-run it rather than trusting these
+> numbers; the commands are in [Reproduce this](#reproduce-this).
 
 | | `examples/vulnerable-app` | `examples/secure-app` |
 |---|---|---|
-| CRITICAL CVEs | 22 | 0 |
-| HIGH CVEs | 379 | 44 |
-| Hardcoded secrets | 5 | 0 |
-| Dockerfile findings | 5 (0 error-level) | 0 |
-| Verdict | ❌ FAILED | base-image CVEs only |
+| CRITICAL CVEs | 0 | 0 |
+| HIGH CVEs | 3 | 59 |
+| MEDIUM / LOW CVEs | 167 / 7 | 126 / 93 |
+| Fixable CVEs | 55 of 183 | 105 of 297 |
+| Hardcoded secrets | **5** | 0 |
+| Dockerfile findings | 5 (0 error-level) | **0** |
+| SBOM components | 158 (CycloneDX) / 159 (SPDX) | 90 / 91 |
+| Exit code | `1` | `1` |
+| Verdict | ❌ **FAILED** — 5 hardcoded secrets detected | ❌ **FAILED** — 59 HIGH CVEs (threshold: 10) |
 
-The secure example demonstrates Dockerfile hygiene — digest-pinned base image,
-non-root user, multi-stage build, no secrets. Its remaining HIGH CVEs come from
-the Debian base image, not from the Dockerfile, which is exactly the triage
-split the scanner exists to make visible.
+**Both fail, for opposite reasons, and that is the point.**
+
+The vulnerable app fails on secrets: AWS keys and GitHub tokens committed into
+`app.py`, the `Dockerfile` and `.env.example`. Its CVE count is low today only
+because `ubuntu:latest` was rebuilt recently — in an October 2026 run the same
+image carried 22 CRITICAL and 379 HIGH. That volatility is exactly why the gate
+reads a policy rather than a fixed number.
+
+The secure app fails on CVEs it does not control. Its Dockerfile is clean —
+digest-pinned base image, non-root user, multi-stage build, no secrets, zero
+Hadolint findings — but the `python:3.12-slim` base it pins contributes 59 HIGH
+CVEs, over the default threshold of 10. **Nothing in the Dockerfile can fix
+that**; the options are to re-pin to a patched base, accept the risk by raising
+`HIGH_THRESHOLD`, or move to a smaller base. Separating "your Dockerfile is
+wrong" from "your base image is old" is the triage split the scanner exists to
+make visible, and hiding the second behind a green check would defeat it.
 
 ---
 
@@ -131,8 +151,9 @@ docker-scan image vuln-app:latest --fail-on-severity CRITICAL,HIGH,MEDIUM
 
 ### 3. Expected Output
 
-Scanning `alpine:3.19` with the default policy (fail on CRITICAL, allow up to
-10 HIGH):
+Scanning `alpine:3.19` with the shipped defaults — `FAIL_ON_SEVERITY=CRITICAL,HIGH`,
+`CRITICAL_THRESHOLD=0`, `HIGH_THRESHOLD=10`, so any CRITICAL fails and more
+than 10 HIGH fails:
 
 ```
 ──────────────────── 🔒 Docker Security Scanner ────────────────────
@@ -180,9 +201,15 @@ allows them. When it fails, it says exactly why:
 
 | Code | Meaning |
 |------|---------|
-| `0` | Policy passed |
-| `1` | Policy violated — findings over threshold, secrets, Dockerfile errors, **or a scanner that did not run** |
-| `2` | Scanner or configuration error |
+| `0` | A verdict was reached and the policy passed. |
+| `1` | A verdict was reached and the policy was violated — findings over threshold, hardcoded secrets, Dockerfile errors, or a scanner that failed to run. |
+| `2` | No verdict could be reached — invalid configuration, or, for `docker-scan dockerfile`, Hadolint itself could not run. |
+
+The distinction is whether a verdict exists, not whether a tool failed. For
+`docker-scan image`, a missing Trivy is recorded against that scanner and
+becomes a policy violation, so it exits `1`: the gate fails closed and the
+reports explain why. For `docker-scan dockerfile` there is only one tool, so if
+Hadolint cannot run there is nothing to decide and it exits `2`.
 
 ---
 
@@ -336,25 +363,39 @@ Dockerfile and scan paths exist (raising `DockerfileNotFoundError` or
 `ScanPathNotFoundError` if not) and hands the image reference to Trivy as a
 string. Pulling, layer walking and OS detection are all Trivy's job.
 
-**Stage 2: Security Scanning (Parallelized Design)**
+**Stage 2: Security scanning (sequential)**
+
+The three tools run one after another, in this order. There is no threading or
+multiprocessing anywhere in the codebase, which is why the console output is
+numbered `Step 1/4` through `Step 4/4`.
+
 ```text
-Trivy CVE Scan ────┐
-                   ├──→ Results Aggregation
-Hadolint Lint ─────┤
-                   │
-Gitleaks Secret ───┘
+Trivy CVE scan  ->  Hadolint lint  ->  Gitleaks secrets  ->  SBOM  ->  aggregate
 ```
 
-**Stage 3: Analysis & Decision**
+Each step is independent: if one fails, the others still run, and the failure is
+recorded against that tool rather than aborting the pipeline.
+
+**Stage 3: Policy decision**
+
+One `PolicyDecision`, produced by `SecurityScanner.evaluate_policy()`. With the
+defaults shipped in the code:
+
 ```text
-Aggregated Results
-        ↓
-  Severity Scoring
-        ↓
-  Policy Check (CRITICAL ≤ 0?)
-        ├─→ PASS: Proceed to production ✅
-        └─→ FAIL: Block deployment ❌
+Aggregated results
+        |
+        +-- any scanner failed to run?            -> FAIL   (FAIL_ON_SCANNER_ERROR=true)
+        +-- CRITICAL CVEs  >  0                   -> FAIL   (CRITICAL_THRESHOLD=0)
+        +-- HIGH CVEs      > 10                   -> FAIL   (HIGH_THRESHOLD=10)
+        +-- any hardcoded secret                  -> FAIL
+        +-- any Hadolint error-level finding      -> FAIL   (FAIL_ON_DOCKERFILE_ERRORS=true)
+        |
+        +-- otherwise                             -> PASS
 ```
+
+MEDIUM and LOW CVEs do not fail the build unless you add them to
+`FAIL_ON_SEVERITY`. Setting `HIGH_THRESHOLD=0` disables the HIGH check
+altogether rather than making it stricter.
 
 **Stage 4: Report Generation**
 ```text
@@ -454,26 +495,57 @@ docker run --rm -v "$(pwd):/scan-target:ro" -v "$(pwd)/reports:/reports" securit
 
 ### Option 2: Manual Installation (Full Control)
 
-**Step 1: Install system dependencies**
-```bash
-# macOS
-brew install trivy hadolint gitleaks python@3.11
+**Step 1: install the three tools**
 
-# Ubuntu/Debian
-sudo apt-get update && sudo apt-get install -y trivy
-curl -sSL https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64 \
-  -o /usr/local/bin/hadolint && chmod +x /usr/local/bin/hadolint
-curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.18.4/gitleaks_8.18.4_linux_x64.tar.gz \
-  | tar xz gitleaks && sudo mv gitleaks /usr/local/bin/
+These are the exact versions pinned in [`docker/Dockerfile`](docker/Dockerfile)
+and installed by CI, so a local run matches a CI run.
+
+macOS:
+
+```bash
+brew install trivy hadolint gitleaks
 ```
 
-**Step 2: Install Python package**
+Linux (x86_64) — pinned release binaries:
+
+```bash
+TRIVY_VERSION=0.75.0 HADOLINT_VERSION=2.12.0 GITLEAKS_VERSION=8.18.4; \
+curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+  | sudo tar -xz -C /usr/local/bin trivy && \
+sudo curl -fsSL -o /usr/local/bin/hadolint \
+  "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-Linux-x86_64" && \
+sudo chmod +x /usr/local/bin/hadolint && \
+curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+  | tar -xz gitleaks && sudo mv gitleaks /usr/local/bin/
+```
+
+> `apt-get install trivy` does **not** work on a stock Ubuntu — Trivy is not in
+> the default archives. Use the pinned binary above, or add Aqua Security's
+> repository first:
+>
+> ```bash
+> sudo apt-get install -y wget gnupg
+> wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key \
+>   | gpg --dearmor | sudo tee /usr/share/keyrings/trivy.gpg > /dev/null
+> echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+>   | sudo tee /etc/apt/sources.list.d/trivy.list
+> sudo apt-get update && sudo apt-get install -y trivy
+> ```
+>
+> That repository tracks the latest release rather than the pinned one, so the
+> version you get will drift from CI.
+
+**Step 2: install the scanner**
+
 ```bash
 git clone https://github.com/Vaibhav27072004/Automated-Docker-Image-Security-Scanner.git
 cd Automated-Docker-Image-Security-Scanner
-pip install -r requirements.txt
 pip install -e .
 ```
+
+`pip install -e .` already installs the five runtime dependencies; a separate
+`pip install -r requirements.txt` is not needed. For the test and lint tooling
+as well, use `pip install -e ".[dev]"`.
 
 **Step 3: Verify installation**
 ```bash
@@ -580,8 +652,11 @@ Understand which packages are actually vulnerable:
 docker-scan image myapp:latest \
   --output-dir ./reports
 
-# Parse JSON to find fixable criticals
-jq '.trivy.vulnerabilities[] | select(.severity=="CRITICAL" and .is_fixable==true)' reports/security_report.json
+# Which findings are both severe and actually fixable?
+jq '.trivy.vulnerabilities[]
+    | select(.severity=="HIGH" and .is_fixable==true)
+    | {id, package_name, installed_version, fixed_version}' \
+  reports/security_report.json
 
 # Shows you exactly which packages to upgrade first
 # Instead of upgrading everything (breaking changes), 
@@ -1193,7 +1268,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for full guidelines, code quality standar
 
 | Metric | Status | Enforced by |
 |--------|--------|-------------|
-| **Test coverage** | 96% (269 tests) | `pytest --cov-fail-under=85` |
+| **Test coverage** | 96.61% (278 tests), minimum 85% | `fail_under` in `pyproject.toml`, and `--cov-fail-under=85` in CI |
 | **Formatting** | clean | `black --check` |
 | **Import order** | clean | `isort --check-only` |
 | **Lint** | clean | `flake8` |

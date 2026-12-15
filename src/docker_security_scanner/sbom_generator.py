@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .utils import (
+    ConfigurationError,
     ScanExecutionError,
     ScannerConfig,
     ToolNotFoundError,
@@ -169,11 +170,11 @@ class SBOMGenerator:
 
         Raises:
             ScanExecutionError: If Trivy fails.
-            ValueError: If sbom_format is not supported.
+            ConfigurationError: If sbom_format is not supported.
         """
         sbom_format = sbom_format.lower()
         if sbom_format not in ("cyclonedx", "spdx"):
-            raise ValueError(f"Unsupported SBOM format: {sbom_format}")
+            raise ConfigurationError(f"Unsupported SBOM format: {sbom_format}")
 
         logger.info("Generating %s SBOM for image: %s", sbom_format.upper(), image)
 

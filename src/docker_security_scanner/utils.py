@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from rich.console import Console
 from rich.logging import RichHandler
 
@@ -67,6 +67,9 @@ SEVERITY_ORDER: dict[str, int] = {
     "NONE": 0,
 }
 
+VALID_REPORT_FORMATS: frozenset[str] = frozenset({"html", "json", "markdown"})
+VALID_SBOM_FORMATS: frozenset[str] = frozenset({"cyclonedx", "spdx"})
+
 SEVERITY_COLORS: dict[str, str] = {
     "CRITICAL": "bold red",
     "HIGH": "red",
@@ -104,6 +107,16 @@ class ToolNotFoundError(ScannerError):
             f"Please install it and ensure it is on your PATH."
         )
         self.tool_name = tool_name
+
+
+class ConfigurationError(ScannerError):
+    """Raised when the scanner is misconfigured (bad env var, unknown format).
+
+    A ScannerError subclass so the CLI reports it as exit code 2 -- a run that
+    produced no verdict -- rather than letting it escape as a traceback or be
+    mistaken for exit code 1, which means a verdict was reached and the policy
+    was violated.
+    """
 
 
 class DockerfileNotFoundError(ScannerError):
@@ -204,6 +217,35 @@ class ScannerConfig(BaseModel):
             return [s.strip().lower() for s in v.split(",") if s.strip()]
         return list(v)
 
+    @field_validator("report_formats")
+    @classmethod
+    def _known_report_formats(cls, v: list[str]) -> list[str]:
+        """Reject an unknown report format at load time.
+
+        A typo in REPORT_FORMATS used to surface as an unhandled ValueError
+        after the scan had already run, which both wasted the scan and exited
+        1 -- indistinguishable from a policy violation.
+        """
+        unknown = [f for f in v if f not in VALID_REPORT_FORMATS]
+        if unknown:
+            raise ValueError(
+                f"Unknown report format(s): {', '.join(sorted(unknown))}. "
+                f"Supported: {', '.join(sorted(VALID_REPORT_FORMATS))}."
+            )
+        return v
+
+    @field_validator("sbom_formats")
+    @classmethod
+    def _known_sbom_formats(cls, v: list[str]) -> list[str]:
+        """Reject an unknown SBOM format at load time."""
+        unknown = [f for f in v if f not in VALID_SBOM_FORMATS]
+        if unknown:
+            raise ValueError(
+                f"Unknown SBOM format(s): {', '.join(sorted(unknown))}. "
+                f"Supported: {', '.join(sorted(VALID_SBOM_FORMATS))}."
+            )
+        return v
+
     @classmethod
     def from_env(cls) -> "ScannerConfig":
         """Create a ScannerConfig instance from environment variables.
@@ -211,6 +253,14 @@ class ScannerConfig(BaseModel):
         Values arrive as strings and are coerced by the field validators above,
         so the comma-separated list variables are passed through verbatim.
         """
+        try:
+            return cls._from_env_unchecked()
+        except ValidationError as exc:
+            raise ConfigurationError(_format_validation_error(exc)) from exc
+
+    @classmethod
+    def _from_env_unchecked(cls) -> "ScannerConfig":
+        """Build the config straight from the environment, without wrapping."""
         return cls(
             fail_on_severity=_env_str("FAIL_ON_SEVERITY", "CRITICAL,HIGH"),
             critical_threshold=_env_int("CRITICAL_THRESHOLD", 0),
@@ -232,6 +282,16 @@ class ScannerConfig(BaseModel):
             log_level=_env_str("LOG_LEVEL", "INFO"),
             log_file=os.getenv("LOG_FILE") or None,
         )
+
+
+def _format_validation_error(exc: "ValidationError") -> str:
+    """Render a pydantic validation error as a single readable line."""
+    parts = []
+    for err in exc.errors():
+        field = ".".join(str(p) for p in err.get("loc", ())) or "config"
+        msg = err.get("msg", "invalid value")
+        parts.append(f"{field}: {msg.removeprefix('Value error, ')}")
+    return "; ".join(parts)
 
 
 # ─── Environment helpers ──────────────────────────────────────────────────────

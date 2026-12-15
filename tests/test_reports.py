@@ -13,13 +13,18 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from docker_security_scanner.gitleaks_scanner import GitleaksResult, SecretFinding
 from docker_security_scanner.hadolint_scanner import HadolintResult, LintIssue
 from docker_security_scanner.report_generator import ReportGenerator, md_cell
 from docker_security_scanner.scanner import AggregatedResult, SecurityScanner
 from docker_security_scanner.trivy_scanner import CVE, TrivyScanResult
-from docker_security_scanner.utils import ScannerConfig
+from docker_security_scanner.utils import (
+    ConfigurationError,
+    ScannerConfig,
+    ScannerError,
+)
 
 
 def _result(image: str = "demo:latest") -> AggregatedResult:
@@ -277,7 +282,19 @@ class TestGenerateAll:
         assert out.is_dir()
 
     def test_unknown_format_raises(self, config: ScannerConfig, tmp_path: Path) -> None:
-        """A typo in REPORT_FORMATS must fail loudly, not silently skip."""
-        config.report_formats = ["json", "pdf"]
-        with pytest.raises(ValueError, match="Unknown report format"):
+        """A typo in REPORT_FORMATS must fail loudly, not silently skip.
+
+        ConfigurationError is a ScannerError, so the CLI reports it as exit 2
+        (no verdict reached) instead of letting it escape as a traceback and
+        exit 1, which means a verdict WAS reached and the policy was violated.
+        """
+        # Bypass field validation to reach the generator's own guard.
+        object.__setattr__(config, "report_formats", ["json", "pdf"])
+        with pytest.raises(ConfigurationError, match="Unknown report format"):
             ReportGenerator(config).generate_all(_evaluated(config, _result()), str(tmp_path))
+        assert issubclass(ConfigurationError, ScannerError)
+
+    def test_unknown_format_is_rejected_at_config_load(self) -> None:
+        """The typo is caught before a scan runs, not after it wasted one."""
+        with pytest.raises(ValidationError, match="Unknown report format"):
+            ScannerConfig(report_formats=["json", "pdf"])

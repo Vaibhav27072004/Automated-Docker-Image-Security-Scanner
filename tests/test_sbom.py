@@ -17,6 +17,7 @@ from docker_security_scanner.sbom_generator import (
     SBOMResult,
 )
 from docker_security_scanner.utils import (
+    ConfigurationError,
     ScanExecutionError,
     ScannerConfig,
     ToolNotFoundError,
@@ -83,7 +84,7 @@ class TestSBOMGenerator:
     def test_unsupported_format_rejected(self, mock_run: MagicMock, config: ScannerConfig) -> None:
         mock_run.return_value = MagicMock(returncode=0)
         generator = SBOMGenerator(config)
-        with pytest.raises(ValueError, match="Unsupported SBOM format"):
+        with pytest.raises(ConfigurationError, match="Unsupported SBOM format"):
             generator.generate("alpine:3.19", "swid")
 
     @patch("subprocess.run")

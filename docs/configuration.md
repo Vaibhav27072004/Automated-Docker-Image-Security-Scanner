@@ -143,6 +143,16 @@ trustedRegistries:
 | `SBOM_FORMATS` | `cyclonedx,spdx` | Comma-separated SBOM formats |
 | `MAX_JSON_VULNERABILITIES` | `1000` | Cap on CVE records in the JSON report (0 = unlimited) |
 
+Unknown values are rejected when the configuration loads, before any scan
+runs, and the CLI exits `2`:
+
+```console
+$ REPORT_FORMATS=json,pdf docker-scan image alpine:3.19
+Configuration error: report_formats: Unknown report format(s): pdf. Supported: html, json, markdown.
+$ echo $?
+2
+```
+
 `MAX_JSON_VULNERABILITIES` trims only the detail list; the summary counts always
 describe every finding. An image with 6,000 CVEs would otherwise produce a
 multi-megabyte JSON artifact on every CI run.

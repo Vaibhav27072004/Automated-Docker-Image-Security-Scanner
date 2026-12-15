@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .utils import ScannerConfig, ensure_dir, write_json
+from .utils import ConfigurationError, ScannerConfig, ensure_dir, write_json
 
 if TYPE_CHECKING:
     from .scanner import AggregatedResult
@@ -95,7 +95,7 @@ class ReportGenerator:
             Dictionary mapping format -> file path.
 
         Raises:
-            ValueError: If an unknown format is configured.
+            ConfigurationError: If an unknown format is configured.
         """
         out = ensure_dir(output_dir)
         paths: dict[str, str] = {}
@@ -108,7 +108,9 @@ class ReportGenerator:
         for fmt in self.config.report_formats:
             writer = writers.get(fmt)
             if writer is None:
-                raise ValueError(f"Unknown report format {fmt!r}. Supported: {sorted(writers)}")
+                raise ConfigurationError(
+                    f"Unknown report format {fmt!r}. Supported: {sorted(writers)}"
+                )
             paths[fmt] = writer(result, out)
 
         logger.info("Reports written to %s: %s", out, list(paths.keys()))
